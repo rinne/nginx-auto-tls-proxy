@@ -2,6 +2,15 @@
 
 All notable changes to `nginx-auto-tls-proxy` are recorded here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.1] - 2026-11-29
+
+A clearer startup error for a common `SITE_ALLOWED_IPS` mistake. Pull and
+recreate the container; there is nothing to configure.
+
+### Fixed
+
+- `SITE_ALLOWED_IPS` groups written with commas between them, as in `a.example.com:10.0.0.1, b.example.com:10.0.0.2`, stopped the container with "Invalid IP/CIDR ... (IPv6 must be bracketed)", which pointed at the wrong problem: the second group was read as an address of the first. The error now says that groups are separated by `;`, not `,`, and shows the corrected form. Other invalid addresses, including unbracketed IPv6, keep the old message. Valid values behave exactly as before.
+
 ## [1.2.0] - 2026-11-28
 
 Generated robots.txt. Pull and recreate the container; nothing changes unless

@@ -688,8 +688,17 @@ if [[ -n "${SITE_ALLOWED_IPS:-}" ]]; then
         for _ip in "${_ips[@]}"; do
             _ip="$(trim_spaces "$_ip")"
             [[ -z "$_ip" ]] && continue
-            is_allowed_ip "$_ip" \
-                || die "Invalid IP/CIDR in SITE_ALLOWED_IPS for $_ip_label: $_ip (IPv6 must be bracketed, e.g. [2001:db8::/32])"
+            if ! is_allowed_ip "$_ip"; then
+                # `host:ip` here is a new group written after a comma instead
+                # of a semicolon. Unbracketed IPv6 cannot look like this: the
+                # part after its first colon is never a valid address alone.
+                _ip_next_host="$(lower "$(trim_spaces "${_ip%%:*}")")"
+                _ip_next_addr="$(trim_spaces "${_ip#*:}")"
+                if [[ "$_ip" == *:* ]] && is_valid_hostname "$_ip_next_host" && is_allowed_ip "$_ip_next_addr"; then
+                    die "SITE_ALLOWED_IPS groups are separated by ';', not ',': $_ip after the addresses of $_ip_label starts a new group (write ...;$_ip)"
+                fi
+                die "Invalid IP/CIDR in SITE_ALLOWED_IPS for $_ip_label: $_ip (IPv6 must be bracketed, e.g. [2001:db8::/32])"
+            fi
             # Strip brackets: nginx allow/deny take the bare IPv6 address.
             _nip="$_ip"
             [[ "$_nip" == \[*\] ]] && _nip="${_nip:1:${#_nip}-2}"

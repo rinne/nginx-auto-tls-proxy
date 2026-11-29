@@ -1267,6 +1267,10 @@ docker compose pull && docker compose up -d
 Note that a `ports:` change needs `docker compose up -d` to recreate the
 container — `docker compose restart` will not pick it up.
 
+**1.2.0 → 1.2.1** only improves one startup error: `SITE_ALLOWED_IPS` groups
+separated by commas instead of semicolons now say so. Pull and recreate as
+above. No configuration changes.
+
 **1.1.1 → 1.2.0** adds generated `/robots.txt` files
 (`ROBOTS_TXT_DENY_HOSTS`, `ROBOTS_TXT_ALLOW_HOSTS`, see
 [Generated robots.txt](#generated-robotstxt)). Nothing changes unless you set

@@ -930,6 +930,16 @@ true
 ' | grep -q 'Invalid IP/CIDR in SITE_ALLOWED_IPS' \
     || { printf 'FAIL: should reject an out-of-range CIDR in SITE_ALLOWED_IPS\n'; exit 1; }
 
+# Negative: a group started after a comma instead of a semicolon gets a hint
+# about the separator, not the generic IPv6 one.
+groups_log="$(docker run --rm \
+    -e STATIC_SITES="a.local,b.local" \
+    -e SITE_ALLOWED_IPS="a.local:10.0.0.1, b.local:10.0.0.2" \
+    -e DRY_RUN=1 \
+    "$PORT_IMG" 2>&1)" && { printf 'FAIL: should have rejected comma-separated SITE_ALLOWED_IPS groups\n'; exit 1; }
+grep -q "groups are separated by ';', not ','" <<< "$groups_log" \
+    || { printf 'FAIL: comma-separated SITE_ALLOWED_IPS groups should get the separator hint\n%s\n' "$groups_log"; exit 1; }
+
 # Negative: unbracketed IPv6 is rejected (must be bracketed).
 docker run --rm \
     -e STATIC_SITES="a.local" \
