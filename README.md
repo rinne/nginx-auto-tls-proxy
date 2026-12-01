@@ -381,14 +381,22 @@ environment:
   PROXY_SITES: "app.example.com:http://app:3000/,api.example.com:http://api:8080/"
 ```
 
-Generated proxy blocks include:
+Generated proxy blocks send these headers to the upstream:
 
-- `Host`
-- `X-Forwarded-For`
-- `X-Forwarded-Proto`
-- `X-Forwarded-Port`
-- `Upgrade`
-- `Connection`
+| Header | Value |
+|---|---|
+| `Host` | The `Host` the client sent. |
+| `X-Real-IP` | The client address as the proxy sees it (`$remote_addr`): the connecting address, or with [`REAL_IP_FROM`](#configuration) the address resolved from the trusted header. A client's own `X-Real-IP` is replaced. |
+| `X-Forwarded-For` | The client's own `X-Forwarded-For` entries, if any, with the client address as the proxy sees it (the same as `X-Real-IP`) appended. Only the rightmost entry comes from the proxy; an upstream that trusts this proxy alone should take that one. |
+| `X-Forwarded-Host` | Same as `Host`. A client's own `X-Forwarded-Host` is replaced. |
+| `X-Forwarded-Proto` | `https`. |
+| `X-Forwarded-Port` | The port the client connected to. |
+| `Forwarded` | Not sent: a client's own `Forwarded` header is removed. |
+| `Upgrade`, `Connection` | For WebSocket and other protocol upgrades. |
+
+Any other header the client sends reaches the upstream unchanged, including
+non-standard client-address headers such as `X-Client-IP` or
+`True-Client-IP`; an upstream should not trust those behind this proxy.
 
 ### Reverse Proxy Network Layouts
 
@@ -1266,6 +1274,15 @@ docker compose pull && docker compose up -d
 
 Note that a `ports:` change needs `docker compose up -d` to recreate the
 container — `docker compose restart` will not pick it up.
+
+**1.2.1 → 1.2.2** is a security fix for proxy sites: a client's own
+`X-Real-IP`, `X-Forwarded-Host` and `Forwarded` headers no longer reach the
+upstream. `X-Real-IP` is now always the client address as the proxy sees it,
+`X-Forwarded-Host` equals `Host`, and `Forwarded` is removed (see
+[Reverse Proxy Sites](#reverse-proxy-sites)). `X-Forwarded-For` is unchanged.
+Pull and recreate as above. No configuration changes; an upstream that relied
+on a `Forwarded` or `X-Forwarded-Host` set by a load balancer in front of this
+proxy no longer gets it.
 
 **1.2.0 → 1.2.1** only improves one startup error: `SITE_ALLOWED_IPS` groups
 separated by commas instead of semicolons now say so. Pull and recreate as

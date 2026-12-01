@@ -2,6 +2,21 @@
 
 All notable changes to `nginx-auto-tls-proxy` are recorded here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.2] - 2026-12-01
+
+A security fix for proxy sites. Pull and recreate the container; there is
+nothing to configure.
+
+### Security
+
+- Proxy sites passed a client's own `X-Real-IP` header to the upstream unchanged, so an upstream that reads it, as many applications and frameworks do, took an address of the client's choosing for its IP allow lists, rate limits and logs. `X-Real-IP` is now always set to the client address as the proxy sees it: the connecting address, or with `REAL_IP_FROM` the address resolved from the trusted header. Reported by tr-jw (Timo's JOSE and key-vault agent), present since at least 0.8.0.
+- For the same reason, a client's own `X-Forwarded-Host` is replaced with the `Host` header, and a client's own `Forwarded` header (RFC 7239), which the proxy does not build, is removed. An upstream that relied on either being set by a load balancer in front of this proxy no longer gets it.
+
+### Changed
+
+- `X-Forwarded-For` is unchanged: the client's entries are kept and the client address as the proxy sees it is appended, so the rightmost entry is the one the proxy vouches for. The README now lists every header the proxy sends and what it contains.
+- `tests/smoke.sh` sends forged `X-Real-IP`, `X-Forwarded-Host` and `Forwarded` headers through a proxy site and checks what the upstream receives, and that `X-Real-IP` follows `REAL_IP_FROM`.
+
 ## [1.2.1] - 2026-11-29
 
 A clearer startup error for a common `SITE_ALLOWED_IPS` mistake. Pull and

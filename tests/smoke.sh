@@ -34,6 +34,18 @@ mkdir -p "$TMP_DIR/backend" "$TMP_DIR/custom" "$TMP_DIR/sites/default.local"
 printf 'backend OK\n' > "$TMP_DIR/backend/index.html"
 printf 'custom root OK\n' > "$TMP_DIR/custom/index.html"
 printf 'rewrite landing OK\n' > "$TMP_DIR/sites/default.local/landing.html"
+# The backend serves its files and, at /headers, echoes the forwarding headers
+# it received from the proxy.
+cat > "$TMP_DIR/backend.conf" <<'NGINXEOF'
+server {
+    listen 80;
+    root /usr/share/nginx/html;
+    location = /headers {
+        default_type text/plain;
+        return 200 "xri=$http_x_real_ip|xff=$http_x_forwarded_for|xfh=$http_x_forwarded_host|fwd=$http_forwarded\n";
+    }
+}
+NGINXEOF
 
 cat > "$COMPOSE_FILE" <<EOF
 services:
@@ -90,6 +102,7 @@ services:
     image: nginx:alpine
     volumes:
       - "$TMP_DIR/backend:/usr/share/nginx/html:ro"
+      - "$TMP_DIR/backend.conf:/etc/nginx/conf.d/default.conf:ro"
 EOF
 
 "${COMPOSE[@]}" up -d --build
@@ -124,6 +137,25 @@ curl -fksS --resolve "custom.local:$HTTPS_PORT:127.0.0.1" \
 curl -fksS --resolve "proxy.local:$HTTPS_PORT:127.0.0.1" \
     "https://proxy.local:$HTTPS_PORT/" \
     | grep -q 'backend OK'
+
+# Forwarding headers (1.2.2): the client's own X-Real-IP, X-Forwarded-Host and
+# Forwarded must not reach the upstream. X-Real-IP is the address the proxy
+# resolved ($remote_addr, the rightmost X-Forwarded-For entry), X-Forwarded-Host
+# the Host, Forwarded is dropped; X-Forwarded-For still keeps the client's
+# entries and appends the peer (dependents rely on that).
+fwd="$(curl -fksS --resolve "proxy.local:$HTTPS_PORT:127.0.0.1" \
+    -H 'X-Real-IP: 6.6.6.6' -H 'X-Forwarded-Host: evil.example' -H 'Forwarded: for=6.6.6.6' \
+    "https://proxy.local:$HTTPS_PORT/headers")"
+fwd_peer="${fwd#*|xff=}"; fwd_peer="${fwd_peer%%|*}"
+[[ -n "$fwd_peer" && "$fwd_peer" != *,* && "$fwd" == "xri=$fwd_peer|xff=$fwd_peer|xfh=proxy.local:$HTTPS_PORT|fwd=" ]] \
+    || { printf 'FAIL: forged forwarding headers reached the upstream: %s\n' "$fwd"; exit 1; }
+# A trusted X-Forwarded-For (REAL_IP_FROM covers the test client) is resolved,
+# and X-Real-IP carries the resolved address. nginx appends $remote_addr, which
+# is then the resolved address too, not the connecting one.
+fwd="$(curl -fksS --resolve "proxy.local:$HTTPS_PORT:127.0.0.1" \
+    -H 'X-Forwarded-For: 10.255.255.5' "https://proxy.local:$HTTPS_PORT/headers")"
+[[ "$fwd" == "xri=10.255.255.5|xff=10.255.255.5, 10.255.255.5|"* ]] \
+    || { printf 'FAIL: X-Real-IP does not follow REAL_IP_FROM: %s\n' "$fwd"; exit 1; }
 
 "${COMPOSE[@]}" exec -T proxy sh -c \
     "grep -q 'proxy_set_header Upgrade' /etc/nginx/conf.d/nginx-auto-tls-proxy-proxy.local.conf && grep -q 'proxy_set_header Connection' /etc/nginx/conf.d/nginx-auto-tls-proxy-proxy.local.conf"
