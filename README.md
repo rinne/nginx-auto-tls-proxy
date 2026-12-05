@@ -1275,6 +1275,12 @@ docker compose pull && docker compose up -d
 Note that a `ports:` change needs `docker compose up -d` to recreate the
 container — `docker compose restart` will not pick it up.
 
+**1.2.2 → 1.2.3** is a security update for both tags with no code changes:
+the images are rebuilt with Alpine's latest OpenSSL (3.5.10, five fixes that
+OpenSSL rates low; the two in its own QUIC implementation do not affect
+nginx's HTTP/3) and xz (5.8.5). nginx and PHP are unchanged. Pull and
+recreate as above. No configuration changes.
+
 **1.2.1 → 1.2.2** is a security fix for proxy sites: a client's own
 `X-Real-IP`, `X-Forwarded-Host` and `Forwarded` headers no longer reach the
 upstream. `X-Real-IP` is now always the client address as the proxy sees it,

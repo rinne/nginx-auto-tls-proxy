@@ -2,6 +2,20 @@
 
 All notable changes to `nginx-auto-tls-proxy` are recorded here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.2.3] - 2026-12-05
+
+Security release for both tags, rebuilt with Alpine's latest package fixes.
+Pull and recreate the container; there is nothing to configure.
+
+### Security
+
+- Both images ship **OpenSSL 3.5.10** (1.2.2 carried 3.5.9), fixing five flaws that OpenSSL rates low. Two are memory exhaustion in OpenSSL's own QUIC implementation, one from retransmitted NEW_CONNECTION_ID frames (CVE-2026-107494, which some scanners report as high) and one from many small out-of-order stream fragments (CVE-2026-84785). nginx's HTTP/3 uses OpenSSL only for the TLS handshake and handles QUIC itself, so the proxy is not exposed to either. The other three are a crash in DANE-enabled TLS clients (CVE-2026-84786), additional authenticated data passed to AES-SIV after the plaintext being left unauthenticated (CVE-2026-120666), and excessive CPU use when verifying crafted CMS or PKCS#7 SignedData with CRL checking enabled (CVE-2026-121482). nginx, certbot and the image's own scripts use none of these. A PHP application on the `-php` tag that uses AES-SIV or verifies CMS or PKCS#7 signatures itself benefits from the update.
+- Both images ship **xz 5.8.5** (1.2.2 carried 5.8.4), released on 2026-12-03 with security fixes in liblzma. They mostly affect compression: the LZMA2 encoder could write a corrupt file and, with dictionaries under 64 KiB, read a few bytes before an array; the x86 BCJ filter could corrupt data or deadlock with buffers over 4 GiB; and reinitializing the multithreaded encoder could overflow a buffer. In these images liblzma is used by libxml2, by certbot's Python and, on the `-php` tag, by PHP's zip extension; nginx does not use it to handle client traffic.
+
+### Changed
+
+- No changes to the code or configuration. nginx stays at 1.31.10 and the `-php` image at PHP 8.5.13; OpenSSL and xz are the only packages that differ from 1.2.2.
+
 ## [1.2.2] - 2026-12-01
 
 A security fix for proxy sites. Pull and recreate the container; there is
