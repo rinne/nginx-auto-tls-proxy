@@ -902,7 +902,20 @@ class Api:
             outcome = {}
         for host, rec in self.store.load().items():
             o = outcome.get(host, {"active": False, "problem": "not restored at startup"})
-            rec = dict(rec, active=o["active"], problem=o["problem"])
+            # The views and checks need the normalized definition. A record
+            # that was left out may not be one, but is still shown and can be
+            # replaced or removed by its owner.
+            site = rec.get("site") if isinstance(rec.get("site"), dict) else {}
+            owner = rec.get("owner") if isinstance(rec.get("owner"), str) else ""
+            if o["active"]:
+                try:
+                    site = validate_site(host, site, self.upstreams.get(owner, set()), bool(self.config.get("export_dir")))
+                except ValidationError as e:
+                    o = {"active": False, "problem": str(e)}
+            if not o["active"]:
+                aliases = site.get("aliases")
+                site = dict(site, aliases=[a for a in aliases if isinstance(a, str)] if isinstance(aliases, list) else [])
+            rec = dict(rec, owner=owner, site=site, active=o["active"], problem=o["problem"])
             self.managed[host] = rec
             if rec["active"]:
                 self.certs[host] = CertState(host)
@@ -1196,7 +1209,7 @@ class Api:
                 ok, msg = nginx_reload()
                 if not ok:
                     self.events.append("nginx.reload_failed", {"error": msg})
-            deleted = {k: rec[k] for k in ("host", "owner", "site", "created_at", "updated_at")}
+            deleted = {k: rec.get(k) for k in ("host", "owner", "site", "created_at", "updated_at")}
             deleted["deleted_at"] = now()
             self.store.mark_deleted(deleted)
             try:
