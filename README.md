@@ -16,7 +16,7 @@ Self-contained nginx reverse proxy container with automatic per-site TLS, Let's 
 - Self-signed fallback certificates on cold start.
 - Optional Let's Encrypt issuance and renewal using HTTP-01 webroot challenges.
 - Optional key reuse across renewals, a choice of key type, and certificate export for co-located consumers such as a mail server (DANE-friendly, atomic generations).
-- An optional local management API on a Unix socket (off by default: no process, no socket) for certificate status, events, renewals and key rotation.
+- An optional local management API on a Unix socket (off by default: no process, no socket) for certificate status, events, renewals and key rotation, and for sites that a co-located service creates and removes itself ("managed sites").
 - HTTP to HTTPS redirects while preserving ACME challenge handling.
 - Optional HSTS, OCSP stapling, basic auth files, real-ip trust, and proxy/body tuning.
 - Dry-run mode and Docker healthcheck.
@@ -146,6 +146,8 @@ docker compose -f dc/try/docker-compose.yaml down -v
 | `PROXY_API_SITES` | `mailer:mail.example.com\|mx.example.com` | Sites from the environment whose certificates a client may renew and rotate: `client:host\|host`, comma-separated per client. |
 | `PROXY_API_FORCE_INTERVAL` | `3600` | Seconds between forced renewals or rotations of one certificate through the API; default `3600`. |
 | `PROXY_API_ORDERS_PER_HOUR` | `20` | Ceiling on new certificate orders per hour that the API's scheduler places; default `20`. |
+| `PROXY_API_UPSTREAMS` | `mailer:http://mailer:8082` | The only upstreams a client's [managed sites](#managed-sites) may route to: `client:url\|url`, comma-separated per client; scheme, host and optional port, no path. Without an entry a client's managed sites can redirect, answer a status or show a placeholder, but not proxy. |
+| `PROXY_API_DELETE_GRACE_DAYS` | `30` | Days a removed managed site's certificate is kept, so that putting the site back reuses it; default `30`. |
 | `LETSENCRYPT_RENEW_INTERVAL_SECONDS` | `43200` | Renewal loop interval. |
 | `LE_RENEW_BEFORE_DAYS` | `30` | Existing LE certs are reused until this close to expiry. |
 | `DRY_RUN` | `1` | Generates config, prints the site plan, runs `nginx -t`, and exits before starting nginx/certbot. |
@@ -1047,7 +1049,9 @@ than Let's Encrypt as `cert=ca`.
 
 An optional HTTP/1.1 + JSON API on a Unix domain socket, for a co-located
 service that needs to follow and steer the proxy's certificates: their state,
-their keys and issuers, renewals and key rotation, as they happen.
+their keys and issuers, renewals and key rotation, as they happen. It can also
+create and remove [managed sites](#managed-sites) of its own, such as the
+MTA-STS host of a mail domain, without a restart of the proxy.
 
 It is **off unless `PROXY_API_ENABLE=1`**. Off means no API process and no
 socket at all; the certificate handling is then exactly as described above.
@@ -1073,6 +1077,7 @@ services:
       PROXY_API_CLIENTS: "mailer:/run/secrets/proxy_api_mailer"
       PROXY_API_GID: "1001"
       PROXY_API_SITES: "mailer:mail.example.com"
+      PROXY_API_UPSTREAMS: "mailer:http://mailer:8082"
     secrets:
       - proxy_api_mailer
 
@@ -1106,7 +1111,9 @@ volumes:
   constant time, and a missing or wrong one gets `401`.
 - **Every client sees every site.** Certificate operations (renew, rotate)
   need a grant: `PROXY_API_SITES=client:host|host`. Sites from the environment
-  are otherwise read-only through the API.
+  are otherwise read-only through the API. A managed site belongs to the
+  client that created it: only that client may change, remove, renew or
+  rotate it.
 - Request bodies are limited to 64 KiB, and every change is logged with the
   client's name.
 
@@ -1122,7 +1129,9 @@ curl -sS --unix-socket /run/proxy-api/api.sock \
 |---|---|
 | `GET /v1/health` | `200` with `"status": "ok"` when nginx and the certificate scheduler are alive, else `503`. |
 | `GET /v1/sites` | All sites, with source, mode, aliases and certificate state in brief. |
-| `GET /v1/sites/{host}` | One site. |
+| `GET /v1/sites/{host}` | One site; for a managed site with its definition. |
+| `PUT /v1/sites/{host}` | Creates or replaces a [managed site](#managed-sites): `201` created, `200` replaced, `202` when a certificate is being obtained. `422` for an invalid definition or one nginx refuses, `409` when a name belongs to a site from the environment or to another managed site, `403` for another client's site. |
+| `DELETE /v1/sites/{host}` | Removes a managed site; its certificate is kept for `PROXY_API_DELETE_GRACE_DAYS`. `?purge=true` forgets the certificate at once, also of a site removed earlier. |
 | `GET /v1/certificates` | The status of every certificate. |
 | `GET /v1/certificates/{host}` | One certificate's status (below). An alias names its site's certificate. |
 | `POST /v1/certificates/{host}/renew` | Renews now: `202`, the result arrives as an event. `403` without a grant, `429` with `Retry-After` within `PROXY_API_FORCE_INTERVAL` of the last forced operation, `409` without Let's Encrypt. |
@@ -1174,6 +1183,10 @@ Errors are JSON too: `{"error": "forbidden", "message": "..."}`.
 | `certificate.issued` | `host`, `generation` (of the export, or `null`), `key_changed`, `issuer_changed`, `not_after`. First issue and every renewal. |
 | `certificate.failed` | `host`, `error`, `rate_limited`, `retry_at`. |
 | `certificate.expiring` | `host`, `not_after`: an attempt failed and the certificate expires within 7 days. At most once a day. |
+| `site.applied` | `host`, `owner`: a managed site was created or changed and nginx serves it. |
+| `site.removed` | `host`, `owner`, `purged`. |
+| `site.apply_failed` | `host`, `owner`, `error`: nginx refused a definition; the previous configuration stays. |
+| `nginx.reload_failed` | `error`: nginx did not reload; the previous configuration was put back. |
 
 Each event has an `id`, a `time`, a `type` and `data`. Ids only grow, also
 across restarts. Events are kept on `/ssl` (in `/ssl/proxy-api`, with the
@@ -1193,6 +1206,87 @@ current certificate, otherwise obtain one), checks for renewal every
 `LETSENCRYPT_RENEW_INTERVAL_SECONDS`, and retries failures with a back-off
 from one hour up to a day, or at the time the CA names. The renewal decision
 itself is certbot's, as before; the bash renewal loop does not run.
+
+### Managed sites
+
+A client creates a site with `PUT /v1/sites/{host}`, and nginx serves it as
+soon as the call returns. The definition is a JSON object; every field is
+optional:
+
+```json
+{
+  "aliases": ["mta-sts.notify.example.com"],
+  "tls": { "key_type": "ecdsa-p256", "reuse_key": true, "export": true },
+  "http": {
+    "routes": [
+      { "path": "/.well-known/mta-sts.txt", "match": "exact",  "upstream": "http://mailer:8082" },
+      { "path": "/u/",                      "match": "prefix", "upstream": "http://mailer:8082" }
+    ],
+    "default": { "action": "redirect", "location": "https://example.com/", "status": 302, "keep_path": false },
+    "robots": "deny",
+    "hsts": false
+  }
+}
+```
+
+```bash
+curl -sS --unix-socket /run/proxy-api/api.sock -H "Authorization: Bearer $TOKEN" \
+    -X PUT -H 'Content-Type: application/json' --data-binary @notify.json \
+    http://localhost/v1/sites/notify.example.com
+```
+
+- **Port 80** serves ACME challenges and redirects everything else to HTTPS,
+  as every site's port-80 server does. **HTTPS** is on port 443 with HTTP/2.
+- **`routes`** come first: `exact` matches one path, `prefix` (the default) a
+  path and everything below it. A route is always proxied, with the same
+  forwarded headers as `PROXY_SITES`, and never redirected (MTA-STS fetchers do
+  not follow redirects). An upstream must be listed for the client in
+  `PROXY_API_UPSTREAMS`. Paths are letters, digits and `. _ ~ / -`; a prefix
+  route for `/` is refused, use the default action `upstream` instead.
+- **`robots`**: `deny` or `allow` serves a generated `/robots.txt`, as
+  `ROBOTS_TXT_*` does; `none` (the default) serves none. A route that covers
+  `/robots.txt` wins.
+- **`default`**, for every other request: `redirect` to `location` with
+  `status` 301, 302 (default), 307 or 308, adding the request's path and query
+  when `keep_path` is true; `status`, a bare status 200-299 or 400-599;
+  `placeholder`, a `200` with the empty page `<!doctype html><title></title>`;
+  or `upstream`, everything to one of the client's upstreams. Without a
+  `default` the site answers `404`.
+- **`hsts`** (default false) adds `Strict-Transport-Security` with
+  `HSTS_MAX_AGE`, or a year when that is not set. `OCSP_STAPLING`,
+  `CLIENT_MAX_BODY_SIZE`, `PROXY_RESOLVER` and the proxy timeouts apply as to
+  the sites from the environment. Allow lists, basic auth and HTTP/3 are not
+  available for managed sites.
+- **`tls`**: `key_type` and `reuse_key` as `CERT_KEY_TYPE` and
+  `REUSE_CERT_KEYS`; `export` (needs `CERT_EXPORT_DIR`) exports the
+  certificate as `CERT_EXPORT_SITES` does. A new site starts with a
+  self-signed certificate covering its names; the API then obtains one from the
+  CA (`202`, then `certificate.issued` or `certificate.failed` events) and
+  renews it like any other.
+
+A definition is checked strictly: unknown fields, a name that is a site or
+alias from the environment or belongs to another managed site, and an upstream
+the client may not use are refused, and nothing changes. The generated
+configuration is tested with `nginx -t` before it replaces the old one, and
+the reload is confirmed before the call returns. A client that takes the name
+of another client's removed site starts afresh: the kept certificate is
+purged, not handed over.
+
+Managed sites use port 443, so the API cannot be turned on while a
+`TLS_TERMINATOR_PROXY` site listens on 443.
+
+Managed sites are stored in `/ssl/managed-sites` and restored at every start,
+before nginx starts. A stored site that no longer fits the environment (its
+name now belongs to a site from the environment, or its upstream was taken off
+`PROXY_API_UPSTREAMS`) is left out and reported: `GET /v1/sites/{host}` shows
+`"active": false` with the `problem`, and the client can fix it with a new
+`PUT` or remove it. With the API off, managed sites are not served, but their
+records and certificates stay for when it is turned on again.
+
+`DELETE /v1/sites/{host}` stops serving the site at once. Its certificate is
+kept for `PROXY_API_DELETE_GRACE_DAYS` (default 30), so that putting the site
+back within that time needs no new order from the CA; then it is deleted.
+`?purge=true` deletes it right away. Certificates are never revoked.
 
 ## PHP-Enabled Sites
 
@@ -1608,6 +1702,14 @@ docker compose pull && docker compose up -d
 Note that a `ports:` change needs `docker compose up -d` to recreate the
 container — `docker compose restart` will not pick it up.
 
+**1.4.0 → 1.5.0** adds [managed sites](#managed-sites) to the management
+API (`PUT` and `DELETE /v1/sites/{host}`, `PROXY_API_UPSTREAMS`,
+`PROXY_API_DELETE_GRACE_DAYS`). With the API off nothing changes, and the
+generated configuration is still identical to 1.2.3's. With it on, the
+default server on port 443 is always there, as managed sites use that port,
+and a `TLS_TERMINATOR_PROXY` site on port 443 is refused.
+Pull and recreate as above.
+
 **1.3.0 → 1.4.0** adds the optional [management API](#management-api)
 (`PROXY_API_*`). Nothing changes unless `PROXY_API_ENABLE=1`: no process, no
 socket, and the generated configuration is still identical to 1.2.3's. Other
@@ -1783,8 +1885,12 @@ run, and that restarts and self-signed certificates export nothing. On the
 same stack it then checks that the management API is off by default, and
 with it on: socket permissions, authentication, grants, status, forced
 renewal and key rotation through events, the rate limit, the ACME account,
-long polling, and events surviving a restart. `tests/unit.sh` runs the API
-daemon's unit tests in the built image.
+long polling, and events surviving a restart. Managed sites follow: routes to
+an upstream container, every default action, robots.txt, HTTP-01 issuance,
+export and renewal, ownership and refusals, an invalid update that leaves the
+site as it was, restoring after a restart (and leaving out a stored site that
+no longer fits), removal and purge. `tests/unit.sh` runs the API daemon's unit
+tests in the built image.
 
 `tests/compare-config.sh [version]` runs a set of configurations that use none
 of the settings added since a baseline release (default 1.2.3) through
@@ -1854,7 +1960,7 @@ nginx-auto-tls-proxy/php/  baked php.ini and FPM master config (only used when W
 scripts/publish.sh         manual Docker Hub release helper
 tests/smoke.sh             end-to-end Docker smoke test (plain image)
 tests/smoke-php.sh         end-to-end Docker smoke test (-php image)
-tests/smoke-acme.sh        issuance, key reuse and export against Pebble
+tests/smoke-acme.sh        issuance, key reuse, export, the management API and managed sites against Pebble
 tests/compare-config.sh    generated configuration against a baseline release
 tests/unit.sh, tests/unit/ unit tests of the management API daemon
 tests/h3client/            Debian curl sidecar with HTTP/3 for the smoke tests' QUIC probes

@@ -9,7 +9,10 @@ CERTBOT_LOGS_DIR="$CERTBOT_BASE_DIR/logs"
 # Runtime settings for the certificate scripts, all under one directory that
 # the entrypoint rewrites at every start (never part of the nginx config):
 #   sites/<name>   per certificate (the primary site): plain key=value lines,
-#                  read with read_setting and never sourced
+#                  read with read_setting and never sourced; source=env for
+#                  sites from the environment, source=managed (and owner=)
+#                  for the management API's managed sites, which it writes
+#                  itself after the entrypoint has rewritten the directory
 #   certbot.conf   the ACME account settings (email, server, staging)
 #   export.conf    the export directory and group, when CERT_EXPORT_DIR is set
 CERT_RUN_DIR="/etc/nginx-auto-tls-proxy/certs"

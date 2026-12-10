@@ -329,7 +329,8 @@ for _setting in \
     LETSENCRYPT_SERVER LETSENCRYPT_RENEW_INTERVAL_SECONDS LE_RENEW_BEFORE_DAYS \
     REUSE_CERT_KEYS CERT_KEY_TYPE CERT_EXPORT_DIR CERT_EXPORT_SITES CERT_EXPORT_GID \
     PROXY_API_ENABLE PROXY_API_SOCKET PROXY_API_GID PROXY_API_CLIENTS PROXY_API_SITES \
-    PROXY_API_FORCE_INTERVAL PROXY_API_ORDERS_PER_HOUR \
+    PROXY_API_FORCE_INTERVAL PROXY_API_ORDERS_PER_HOUR PROXY_API_UPSTREAMS \
+    PROXY_API_DELETE_GRACE_DAYS \
     PHP_MEMORY_LIMIT PHP_MAX_EXECUTION_TIME PHP_FPM_PROFILE \
     DRY_RUN; do
     [[ -n "${!_setting+isset}" ]] && printf -v "$_setting" '%s' "$(trim_spaces "${!_setting}")"
@@ -1065,12 +1066,14 @@ PROXY_API_ENABLED=0
 PROXY_API_CONFIG=/etc/nginx-auto-tls-proxy/api/config.json
 declare -A PROXY_API_CLIENT_MAP=()
 declare -A PROXY_API_GRANTS=()
+declare -A PROXY_API_UPSTREAM_MAP=()
 if [[ "${PROXY_API_ENABLE:-0}" == "1" ]]; then
     PROXY_API_ENABLED=1
     PROXY_API_SOCKET="${PROXY_API_SOCKET:-/run/proxy-api/api.sock}"
     PROXY_API_GID="${PROXY_API_GID:-0}"
     PROXY_API_FORCE_INTERVAL="${PROXY_API_FORCE_INTERVAL:-3600}"
     PROXY_API_ORDERS_PER_HOUR="${PROXY_API_ORDERS_PER_HOUR:-20}"
+    PROXY_API_DELETE_GRACE_DAYS="${PROXY_API_DELETE_GRACE_DAYS:-30}"
     if [[ "$PROXY_API_SOCKET" == */ || "$PROXY_API_SOCKET/" == *"/../"* || "$PROXY_API_SOCKET/" == *"/./"* ]] \
             || ! is_safe_path "$PROXY_API_SOCKET" || [[ "$(dirname "$PROXY_API_SOCKET")" == "/" ]]; then
         die "PROXY_API_SOCKET must be an absolute path below a directory, such as /run/proxy-api/api.sock; got: $PROXY_API_SOCKET"
@@ -1085,6 +1088,13 @@ if [[ "${PROXY_API_ENABLE:-0}" == "1" ]]; then
         || die "PROXY_API_FORCE_INTERVAL must be a number of seconds; got: $PROXY_API_FORCE_INTERVAL"
     is_positive_int "$PROXY_API_ORDERS_PER_HOUR" \
         || die "PROXY_API_ORDERS_PER_HOUR must be a positive integer; got: $PROXY_API_ORDERS_PER_HOUR"
+    is_non_negative_int "$PROXY_API_DELETE_GRACE_DAYS" \
+        || die "PROXY_API_DELETE_GRACE_DAYS must be a number of days; got: $PROXY_API_DELETE_GRACE_DAYS"
+    # Managed sites are served on port 443, which a stream site cannot share.
+    for _site in "${TLS_TERM_SITES_ARR[@]}"; do
+        [[ "${TLS_TERM_PORT_MAP["$_site"]}" == "443" ]] \
+            && die "PROXY_API_ENABLE=1 serves managed sites on port 443, which TLS_TERMINATOR_PROXY site $_site uses; give it another port"
+    done
 
     # PROXY_API_CLIENTS=name:/path/to/token-file[,name:file...]
     [[ -n "${PROXY_API_CLIENTS:-}" ]] \
@@ -1131,9 +1141,39 @@ if [[ "${PROXY_API_ENABLE:-0}" == "1" ]]; then
             done
         done
     fi
+
+    # PROXY_API_UPSTREAMS=name:http://host:port|...[,name:...]: the only
+    # upstreams a client's managed sites may route to. Scheme, host and
+    # optional port; no path.
+    if [[ -n "${PROXY_API_UPSTREAMS:-}" ]]; then
+        split_list ',' "$PROXY_API_UPSTREAMS" _parts
+        for _p in "${_parts[@]}"; do
+            _p="$(trim_spaces "$_p")"
+            [[ -z "$_p" ]] && continue
+            [[ "$_p" == *:* ]] || die "PROXY_API_UPSTREAMS entries look like client:http://host:port|...; got: $_p"
+            _c_name="$(trim_spaces "${_p%%:*}")"
+            [[ "${PROXY_API_CLIENT_MAP["$_c_name"]+isset}" == "isset" ]] \
+                || die "PROXY_API_UPSTREAMS names a client that is not in PROXY_API_CLIENTS: $_c_name"
+            split_list '|' "${_p#*:}" _hosts
+            for _u in "${_hosts[@]}"; do
+                _u="$(lower "$(trim_spaces "$_u")")"
+                [[ -z "$_u" ]] && continue
+                [[ "$_u" =~ ^(https?://[a-z0-9]([a-z0-9.-]*[a-z0-9])?)(:([0-9]{1,5}))?/?$ ]] \
+                    || die "PROXY_API_UPSTREAMS URL must look like http://host:port, without a path; got: $_u"
+                _u="${BASH_REMATCH[1]}"
+                if [[ -n "${BASH_REMATCH[4]}" ]]; then
+                    (( 10#${BASH_REMATCH[4]} >= 1 && 10#${BASH_REMATCH[4]} <= 65535 )) \
+                        || die "PROXY_API_UPSTREAMS port must be 1-65535; got: $_u:${BASH_REMATCH[4]}"
+                    _u+=":$(( 10#${BASH_REMATCH[4]} ))"
+                fi
+                PROXY_API_UPSTREAM_MAP["$_c_name"]+="$_u "
+            done
+        done
+    fi
 else
     for _setting in PROXY_API_SOCKET PROXY_API_GID PROXY_API_CLIENTS PROXY_API_SITES \
-        PROXY_API_FORCE_INTERVAL PROXY_API_ORDERS_PER_HOUR; do
+        PROXY_API_FORCE_INTERVAL PROXY_API_ORDERS_PER_HOUR PROXY_API_UPSTREAMS \
+        PROXY_API_DELETE_GRACE_DAYS; do
         [[ -n "${!_setting:-}" ]] && warn "$_setting is ignored: the management API is off (PROXY_API_ENABLE=1 turns it on)"
     done
 fi
@@ -1813,6 +1853,22 @@ write_api_config() {
             printf '%s: %s' "$(json_str "$name")" "$(json_list ${PROXY_API_GRANTS["$name"]})"
         done
         printf '},\n'
+        printf '  "upstreams": {'
+        first=1
+        for name in $(printf '%s\n' "${!PROXY_API_UPSTREAM_MAP[@]}" | sort); do
+            [[ "$first" == 1 ]] || printf ', '
+            first=0
+            # shellcheck disable=SC2086 # the list is space-separated URLs
+            printf '%s: %s' "$(json_str "$name")" "$(json_list ${PROXY_API_UPSTREAM_MAP["$name"]})"
+        done
+        printf '},\n'
+        printf '  "delete_grace_days": %s,\n' "$PROXY_API_DELETE_GRACE_DAYS"
+        printf '  "robots_dir": "/etc/nginx-auto-tls-proxy/managed-robots",\n'
+        _ocsp=false
+        [[ "${OCSP_STAPLING:-0}" == "1" ]] && _ocsp=true
+        printf '  "nginx": {"resolver": %s, "resolver_valid": %s, "read_timeout": %s, "send_timeout": %s, "client_max_body_size": %s, "hsts_max_age": %s, "ocsp_stapling": %s},\n' \
+            "$(json_str "$PROXY_RESOLVER")" "$(json_str "$PROXY_RESOLVER_VALID")" "$(json_str "$PROXY_READ_TIMEOUT")" \
+            "$(json_str "$PROXY_SEND_TIMEOUT")" "$(json_str "$CLIENT_MAX_BODY_SIZE")" "$(json_str "$HSTS_MAX_AGE")" "$_ocsp"
         printf '  "force_interval": %s,\n' "$PROXY_API_FORCE_INTERVAL"
         printf '  "orders_per_hour": %s,\n' "$PROXY_API_ORDERS_PER_HOUR"
         printf '  "renew_interval": %s,\n' "$LETSENCRYPT_RENEW_INTERVAL_SECONDS"
@@ -1895,7 +1951,9 @@ _has_port_443=0
 _default_quic_443=""
 [[ "${HTTP3_PORTS[443]+isset}" == "isset" ]] \
     && _default_quic_443="    listen 443 quic reuseport default_server;"$'\n'
-if [[ "$_has_port_443" == "1" || ${#ALL_SITES[@]} -eq 0 ]]; then
+# Managed sites (management API) always use port 443, so with the API on the
+# catch-all is there even when no site from the environment uses the port.
+if [[ "$_has_port_443" == "1" || ${#ALL_SITES[@]} -eq 0 || "$PROXY_API_ENABLED" == "1" ]]; then
     cat >> /etc/nginx/conf.d/nginx-auto-tls-proxy-00-default.conf <<NGINXEOF
 
 server {
@@ -1941,6 +1999,13 @@ fi
 for _site in "${TLS_TERM_SITES_ARR[@]}"; do
     generate_stream_config "$_site"
 done
+
+# Managed sites of the management API, from /ssl/managed-sites, before nginx
+# is tested and started. Sites that no longer fit are left out and reported.
+if [[ "$PROXY_API_ENABLED" == "1" ]]; then
+    python3 -I /usr/local/lib/nginx-auto-tls-proxy/proxy_api.py --restore "$PROXY_API_CONFIG" \
+        || die "Restoring the management API's managed sites failed"
+fi
 
 render_php_runtime_config
 print_startup_summary

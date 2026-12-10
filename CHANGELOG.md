@@ -2,6 +2,28 @@
 
 All notable changes to `nginx-auto-tls-proxy` are recorded here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.5.0] - 2026-12-10
+
+Managed sites in the management API, the third and last part of fiinu-mailer's
+request: a co-located service creates and removes sites of its own, such as
+the MTA-STS host of a mail domain, without restarting the proxy. Pull and
+recreate the container; nothing changes unless `PROXY_API_ENABLE=1`.
+
+### Added
+
+- `PUT /v1/sites/{host}` creates or replaces a managed site from a JSON definition: aliases; `tls` with `key_type`, `reuse_key` and `export`; `http` with `routes` (exact or prefix paths, always proxied to an upstream with the usual forwarded headers), `robots` (`deny`, `allow`, `none`), `hsts`, and a `default` action for everything else (`redirect` with 301/302/307/308 and optional `keep_path`, a bare `status`, an empty `placeholder` page, or `upstream`). Port 80 serves ACME challenges and redirects to HTTPS, as for every site. A new site is served at once with a self-signed certificate; the API then obtains one from the CA (`202`, results as events) and renews it with the others.
+- Definitions are checked strictly: unknown fields, names that belong to the environment's sites or aliases or to another managed site (`409`), and upstreams outside the client's `PROXY_API_UPSTREAMS` (`client:http://host:port|...`, no paths) are refused (`422`). The generated configuration is tested with `nginx -t` against a staged copy before it replaces the live one, and the call returns once nginx's new workers serve it. A refused definition leaves the site as it was (`site.apply_failed`).
+- A managed site belongs to the client that created it: only that client may change, remove, renew or rotate it (`403` for others). A client that takes the name of another client's removed site starts afresh: the certificate kept for the grace period is purged, not handed over with its key.
+- `DELETE /v1/sites/{host}` stops serving a site at once and keeps its certificate for `PROXY_API_DELETE_GRACE_DAYS` (default 30), so that putting it back needs no new order; `?purge=true` forgets the certificate right away. Nothing is revoked.
+- Managed sites are stored in `/ssl/managed-sites` and restored before nginx starts. A stored site that no longer fits (its name now belongs to the environment, or its upstream was taken off the list) is left out, logged and shown with `"active": false` and the `problem`; the others start.
+- Events `site.applied`, `site.removed`, `site.apply_failed` and `nginx.reload_failed`.
+- `natp-certbot delete <site>` forgets a lineage; certbot runs of the API's jobs and purges take turns, as certbot refuses to run twice at once.
+- `tests/smoke-acme.sh` runs managed sites against Pebble with an upstream container: routes, every default action, robots.txt, HTTP-01 issuance, export and renewal, forwarded headers, ownership and every refusal, an invalid update, a restart with a site that no longer fits, removal and purge. Unit tests cover the definition's validation, the generated configuration, upstream normalization and the site store; `tests/smoke.sh` the new settings' validation.
+
+### Changed
+
+- With the API on, the default server on port 443 is always generated, because managed sites use that port, and a `TLS_TERMINATOR_PROXY` site on port 443 is refused at startup. With the API off the generated configuration is unchanged, still identical to 1.2.3's.
+
 ## [1.4.0] - 2026-12-10
 
 An optional local management API, the second part of fiinu-mailer's request.

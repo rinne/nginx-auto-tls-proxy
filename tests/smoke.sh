@@ -1501,11 +1501,12 @@ api_on_log="$(docker run --rm -e DRY_RUN=1 \
     -e PROXY_API_ENABLE=1 -e PROXY_API_GID=4243 \
     -e PROXY_API_CLIENTS="mailer:/tmp/mailer.token, ops:/tmp/ops.token" \
     -e PROXY_API_SITES="mailer:www.a.local|b.local,ops:b.local" \
+    -e PROXY_API_UPSTREAMS="mailer:HTTP://Mailer:08082/ | https://api.internal, ops:http://10.0.0.5:80" \
     --entrypoint bash "$PORT_IMG" -c '
 printf "%s\n" 0123456789abcdef0123456789abcdef > /tmp/mailer.token
 printf "%s\n" fedcba9876543210fedcba9876543210 > /tmp/ops.token
 /entrypoint.sh 2>&1 || exit 1
-python3 -I -c "import json, sys; c = json.load(open(sys.argv[1])); print(\"grants\", json.dumps(c[\"site_grants\"], sort_keys=True)); print(\"socket\", c[\"socket\"], c[\"gid\"], sorted(c[\"clients\"]))" \
+python3 -I -c "import json, sys; c = json.load(open(sys.argv[1])); print(\"grants\", json.dumps(c[\"site_grants\"], sort_keys=True)); print(\"socket\", c[\"socket\"], c[\"gid\"], sorted(c[\"clients\"])); print(\"upstreams\", json.dumps(c[\"upstreams\"], sort_keys=True), c[\"delete_grace_days\"])" \
     /etc/nginx-auto-tls-proxy/api/config.json
 stat -c "config %a" /etc/nginx-auto-tls-proxy/api/config.json
 ')" || { printf 'FAIL: API settings were rejected\n%s\n' "$api_on_log"; exit 1; }
@@ -1513,6 +1514,7 @@ for want in \
     'Management API: on, socket /run/proxy-api/api.sock (mode 0660, group 4243), clients: mailer,ops' \
     'grants {"mailer": \["a.local", "b.local"\], "ops": \["b.local"\]}' \
     "socket /run/proxy-api/api.sock 4243 \['mailer', 'ops'\]" \
+    'upstreams {"mailer": \["http://mailer:8082", "https://api.internal"\], "ops": \["http://10.0.0.5:80"\]} 30' \
     'config 600'; do
     grep -q -- "$want" <<< "$api_on_log" || { printf 'FAIL: API dry run: expected %s\n%s\n' "$want" "$api_on_log"; exit 1; }
 done
@@ -1543,11 +1545,27 @@ api_neg 'PROXY_API_SOCKET must not be inside /ssl' -e PROXY_API_CLIENTS="mailer:
 api_neg 'PROXY_API_SOCKET must be an absolute path below a directory' -e PROXY_API_CLIENTS="mailer:/tmp/good.token" -e PROXY_API_SOCKET="/api.sock"
 api_neg 'PROXY_API_GID must be a numeric group id' -e PROXY_API_CLIENTS="mailer:/tmp/good.token" -e PROXY_API_GID="mail"
 api_neg 'PROXY_API_ORDERS_PER_HOUR must be a positive integer' -e PROXY_API_CLIENTS="mailer:/tmp/good.token" -e PROXY_API_ORDERS_PER_HOUR=0
+api_neg 'PROXY_API_UPSTREAMS URL must look like http://host:port, without a path' \
+    -e PROXY_API_CLIENTS="mailer:/tmp/good.token" -e PROXY_API_UPSTREAMS="mailer:http://mailer:8082/api"
+api_neg 'PROXY_API_UPSTREAMS port must be 1-65535' \
+    -e PROXY_API_CLIENTS="mailer:/tmp/good.token" -e PROXY_API_UPSTREAMS="mailer:http://mailer:70000"
+api_neg 'PROXY_API_UPSTREAMS names a client that is not in PROXY_API_CLIENTS: ops' \
+    -e PROXY_API_CLIENTS="mailer:/tmp/good.token" -e PROXY_API_UPSTREAMS="ops:http://mailer:8082"
+api_neg 'PROXY_API_DELETE_GRACE_DAYS must be a number of days' \
+    -e PROXY_API_CLIENTS="mailer:/tmp/good.token" -e PROXY_API_DELETE_GRACE_DAYS="-1"
+api_neg 'PROXY_API_ENABLE=1 serves managed sites on port 443, which TLS_TERMINATOR_PROXY site t.local uses' \
+    -e PROXY_API_CLIENTS="mailer:/tmp/good.token" -e HTTPS_PORT_OVERRIDE="a.local:4444" \
+    -e TLS_TERMINATOR_PROXY="t.local:443:backend:5432"
 # Anything but 1 is off, with a warning, as for the other switches.
-api_yes="$(docker run --rm -e DRY_RUN=1 -e STATIC_SITES="a.local" -e PROXY_API_ENABLE=yes "$PORT_IMG" 2>&1)" \
+api_yes="$(docker run --rm -e DRY_RUN=1 -e STATIC_SITES="a.local" -e PROXY_API_ENABLE=yes \
+    -e PROXY_API_UPSTREAMS="mailer:http://mailer:8082" "$PORT_IMG" 2>&1)" \
     || { printf 'FAIL: PROXY_API_ENABLE=yes should only warn\n%s\n' "$api_yes"; exit 1; }
 grep -q 'PROXY_API_ENABLE=yes is treated as 0 (off)' <<< "$api_yes" \
     || { printf 'FAIL: PROXY_API_ENABLE=yes should warn that it is off\n%s\n' "$api_yes"; exit 1; }
+grep -q 'PROXY_API_UPSTREAMS is ignored: the management API is off' <<< "$api_yes" \
+    || { printf 'FAIL: PROXY_API_UPSTREAMS without the API should warn\n%s\n' "$api_yes"; exit 1; }
+grep -q 'nginx-auto-tls-proxy-managed\|managed site' <<< "$api_yes" \
+    && { printf 'FAIL: managed sites must not be restored with the API off\n%s\n' "$api_yes"; exit 1; }
 
 # --- Negative: plain image must reject STATIC_PHP_SITES with a clear error. ---
 NEG_COMPOSE_FILE="$TMP_DIR/docker-compose-php-negative.yaml"

@@ -171,5 +171,130 @@ class AuthTest(unittest.TestCase):
             proxy_api.Api._load_clients({"short": path})
 
 
+NGINX = {"resolver": "127.0.0.11", "resolver_valid": "5s", "read_timeout": "60s", "send_timeout": "60s",
+         "client_max_body_size": "16m", "hsts_max_age": 0}
+UP = {"http://mailer:8082"}
+SITE = {
+    "aliases": ["mta-sts.notify.example.com"],
+    "tls": {"key_type": "ecdsa-p256", "reuse_key": True, "export": True},
+    "http": {
+        "routes": [
+            {"path": "/.well-known/mta-sts.txt", "match": "exact", "upstream": "http://mailer:8082"},
+            {"path": "/u/", "match": "prefix", "upstream": "HTTP://Mailer:8082/"},
+        ],
+        "default": {"action": "redirect", "location": "https://example.com/", "status": 302, "keep_path": False},
+        "robots": "deny",
+        "hsts": False,
+    },
+}
+
+
+class ManagedSiteValidationTest(unittest.TestCase):
+    def validate(self, body, host="notify.example.com", export=True):
+        return proxy_api.validate_site(host, body, UP, export)
+
+    def test_request_example(self):
+        site = self.validate(SITE)
+        self.assertEqual(site["aliases"], ["mta-sts.notify.example.com"])
+        self.assertEqual(site["http"]["routes"][1]["upstream"], "http://mailer:8082")
+        self.assertEqual(site["tls"], {"key_type": "ecdsa-p256", "reuse_key": True, "export": True})
+
+    def test_defaults(self):
+        site = self.validate({})
+        self.assertEqual(site, {"aliases": [], "tls": {"key_type": None, "reuse_key": False, "export": False},
+                                "http": {"routes": [], "default": {"action": "status", "status": 404},
+                                         "robots": "none", "hsts": False}})
+
+    def bad(self, body, fragment, **kw):
+        with self.assertRaises(proxy_api.ValidationError) as cm:
+            self.validate(body, **kw)
+        self.assertIn(fragment, str(cm.exception))
+
+    def test_refusals(self):
+        self.bad({"extra": 1}, "unknown field")
+        self.bad({"http": {"routes": [{"path": "/x", "match": "exact", "upstream": "http://evil:80"}]}}, "not among")
+        self.bad({"http": {"routes": [{"path": "/x", "match": "exact", "upstream": "http://mailer:8082/path"}]}}, "must look like")
+        self.bad({"http": {"routes": [{"path": "/x y", "upstream": "http://mailer:8082"}]}}, "absolute path")
+        self.bad({"http": {"routes": [{"path": "/a/../b", "upstream": "http://mailer:8082"}]}}, "absolute path")
+        self.bad({"http": {"routes": [{"path": "/", "match": "prefix", "upstream": "http://mailer:8082"}]}}, "every request")
+        self.bad({"http": {"routes": [{"path": "/a", "match": "exact", "upstream": "http://mailer:8082"}] * 2}}, "routed twice")
+        self.bad({"http": {"default": {"action": "redirect", "location": "https://x.example/$host"}}}, "absolute http(s) URL")
+        self.bad({"http": {"default": {"action": "redirect", "location": "https://x.example/", "status": 303}}}, "301, 302")
+        self.bad({"http": {"default": {"action": "status", "status": 302}}}, "200-299 or 400-599")
+        self.bad({"http": {"default": {"action": "status", "status": True}}}, "200-299 or 400-599")
+        self.bad({"http": {"default": {"action": "proxy"}}}, "action must be")
+        self.bad({"http": {"robots": "maybe"}}, "robots")
+        self.bad({"tls": {"key_type": "ecdsa-p521"}}, "key_type")
+        self.bad({"tls": {"export": True}}, "CERT_EXPORT_DIR", export=False)
+        self.bad({"tls": {"reuse_key": "yes"}}, "true or false")
+        self.bad({"aliases": ["notify.example.com"]}, "equal to the site")
+        self.bad({"aliases": ["Bad_Name.example.com"]}, "invalid alias")
+        self.bad({}, "invalid hostname", host="localhost")
+        self.bad({}, "invalid hostname", host="10.0.0.1")
+
+    def test_render(self):
+        conf = proxy_api.render_site("notify.example.com", "mailer", self.validate(SITE), NGINX, "/robots")
+        self.assertIn("server_name notify.example.com mta-sts.notify.example.com;", conf)
+        self.assertIn("location = /.well-known/mta-sts.txt {", conf)
+        self.assertIn("location ^~ /u/ {", conf)
+        self.assertIn("set $natp_upstream http://mailer:8082;", conf)
+        self.assertIn('proxy_set_header Forwarded         "";', conf)
+        self.assertIn("return 302 https://example.com/;", conf)
+        self.assertIn("rewrite ^/robots\\.txt$ /robots.txt break;", conf)
+        self.assertIn("root /robots/deny;", conf)
+        self.assertNotIn("Strict-Transport-Security", conf)
+        self.assertIn("ssl_certificate     /ssl/notify.example.com/ssl.crt;", conf)
+        keep = dict(SITE, http=dict(SITE["http"], hsts=True, robots="none",
+                                    default={"action": "redirect", "location": "https://example.com/", "status": 308, "keep_path": True}))
+        conf = proxy_api.render_site("notify.example.com", "mailer", self.validate(keep), NGINX, "/robots")
+        self.assertIn("return 308 https://example.com$request_uri;", conf)
+        self.assertIn('Strict-Transport-Security "max-age=31536000" always;', conf)
+        self.assertNotIn("robots", conf)
+        ph = self.validate({"http": {"default": {"action": "placeholder"}, "robots": "allow",
+                                     "routes": [{"path": "/robots.txt", "match": "exact", "upstream": "http://mailer:8082"}]}})
+        conf = proxy_api.render_site("x.example.com", "mailer", ph, dict(NGINX, resolver="default"), "/robots")
+        self.assertIn("return 200 '<!doctype html><title></title>';", conf)
+        self.assertNotIn("root /robots/allow", conf)   # the route covers /robots.txt
+        self.assertIn("proxy_pass http://mailer:8082;", conf)
+        self.assertNotIn("resolver", conf)
+        hsts = self.validate({"http": {"hsts": True}})
+        conf = proxy_api.render_site("x.example.com", "mailer", hsts, dict(NGINX, hsts_max_age="600", ocsp_stapling=True), "/r")
+        self.assertIn('"max-age=600" always;', conf)
+        self.assertIn("ssl_stapling on;", conf)
+        self.assertIn("return 404;", conf)
+
+    def test_normalize_upstream(self):
+        n = proxy_api.normalize_upstream
+        self.assertEqual(n("HTTP://Mailer:08082/"), "http://mailer:8082")
+        self.assertEqual(n("https://api.internal"), "https://api.internal")
+        self.assertIsNone(n("http://mailer:0"))
+        self.assertIsNone(n("http://mailer:65536"))
+        self.assertIsNone(n("http://mailer:8082/x"))
+        self.assertIsNone(n("ftp://mailer"))
+        self.assertIsNone(n("http://user@mailer"))
+        self.assertEqual(proxy_api.config_upstreams({"upstreams": {"m": ["http://a:01", "bad"]}}), {"m": {"http://a:1"}})
+
+
+class SiteStoreTest(unittest.TestCase):
+    def test_save_delete_forget(self):
+        with tempfile.TemporaryDirectory() as d:
+            store = proxy_api.SiteStore(os.path.join(d, "managed"))
+            rec = {"host": "a.example.com", "owner": "m", "site": {}}
+            store.save(rec)
+            self.assertEqual(list(store.load()), ["a.example.com"])
+            store.mark_deleted(dict(rec, deleted_at=1))
+            self.assertEqual(store.load(), {})
+            self.assertEqual(store.load_deleted()["a.example.com"]["deleted_at"], 1)
+            store.save(rec)   # re-created within the grace period
+            self.assertEqual(store.load_deleted(), {})
+            store.forget("a.example.com")
+            self.assertEqual((store.load(), store.load_deleted()), ({}, {}))
+            # A record whose name does not match its host is ignored.
+            with open(os.path.join(d, "managed", "b.example.com.json"), "w") as f:
+                f.write('{"host": "c.example.com"}')
+            self.assertEqual(store.load(), {})
+            self.assertEqual(os.stat(os.path.join(d, "managed")).st_mode & 0o777, 0o700)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

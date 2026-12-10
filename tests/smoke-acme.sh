@@ -6,7 +6,9 @@
 # pruning, and that restarts and self-signed certificates export nothing.
 # Then the management API (PROXY_API_*) on the same stack: off by default (no
 # process, no socket), and when on its authentication, permissions, status,
-# forced renewal, key rotation, rate limit and event stream.
+# forced renewal, key rotation, rate limit and event stream; and managed
+# sites: routes to an upstream, every default action, robots.txt, ACME
+# issuance and export, ownership and refusals, a restart, removal and purge.
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -68,8 +70,23 @@ cat > "$TMP_DIR/pebble-config.json" <<'EOF'
 }
 EOF
 
+# The upstream of the managed sites.
+cat > "$TMP_DIR/mailer.conf" <<'EOF'
+server {
+    listen 8082;
+    default_type text/plain;
+    location = /.well-known/mta-sts.txt { return 200 "version: STSv1\nmode: enforce\n"; }
+    location /u/ { return 200 "mailer u: $request_uri xri=$http_x_real_ip fwd=$http_forwarded\n"; }
+    location / { return 200 "mailer root: $request_uri\n"; }
+}
+EOF
+
 cat > "$COMPOSE_FILE" <<EOF
 services:
+  mailer:
+    image: nginx:alpine
+    volumes:
+      - "$TMP_DIR/mailer.conf:/etc/nginx/conf.d/default.conf:ro"
   pebble:
     image: "$PEBBLE_IMAGE"
     environment:
@@ -83,7 +100,7 @@ services:
     depends_on: [pebble]
     networks:
       default:
-        aliases: [a.test, www.a.test, b.test, c.test]
+        aliases: [a.test, www.a.test, b.test, c.test, m.test, mta-sts.m.test, n.test]
     volumes:
       - "$TMP_DIR/ssl:/ssl"
       - "$TMP_DIR/export:/export"
@@ -105,6 +122,7 @@ services:
       PROXY_API_CLIENTS: "mailer:/secrets/mailer, other:/secrets/other"
       PROXY_API_SITES: "mailer:www.a.test|b.test"
       PROXY_API_GID: "4243"
+      PROXY_API_UPSTREAMS: "mailer:http://mailer:8082"
 volumes:
   api_socket:
 EOF
@@ -419,5 +437,146 @@ done
 [[ "$(jget "$body" events.0.id)" == "$first" ]] || fail "events were lost in the restart: $body"
 ev="$(wait_event "$last" certificate.failed d.test)"
 [[ "$(jget "$ev" id)" -gt "$last" ]] || fail "event ids restarted: $ev"
+
+# --- Managed sites ---
+# https_get <host> <path>: body, then the status code on the last line, from
+# inside the proxy (so no port needs publishing); headers with HDR=1.
+https_get() {
+    local opts=(-sk -w '\n%{http_code}' --resolve "$1:443:127.0.0.1")
+    [[ "${HDR:-0}" == 1 ]] && opts+=(-D -)
+    "${COMPOSE[@]}" exec -T proxy curl "${opts[@]}" "https://$1$2"
+}
+expect_https() {
+    local host="$1" path="$2" code="$3" text="$4" out
+    out="$(https_get "$host" "$path")" || fail "https://$host$path: no answer"
+    [[ "${out##*$'\n'}" == "$code" && "$out" == *"$text"* ]] \
+        || fail "https://$host$path: expected $code with '$text', got:
+$out"
+}
+put_site() { mailer PUT "/v1/sites/$1" -H 'Content-Type: application/json' --data-binary "$2"; }
+last="$(jget "$(body_of "$(mailer GET '/v1/events?after=0')")" last_id)"
+m_site='{
+  "aliases": ["mta-sts.m.test"],
+  "tls": {"key_type": "ecdsa-p256", "reuse_key": true, "export": true},
+  "http": {
+    "routes": [
+      {"path": "/.well-known/mta-sts.txt", "match": "exact", "upstream": "http://mailer:8082"},
+      {"path": "/u/", "match": "prefix", "upstream": "http://mailer:8082"}
+    ],
+    "default": {"action": "redirect", "location": "https://example.com/", "status": 302, "keep_path": true},
+    "robots": "deny",
+    "hsts": false
+  }
+}'
+resp="$(put_site m.test "$m_site")"
+expect_status 202 "$resp" "creating a managed site that needs a certificate"
+[[ "$(jget "$(body_of "$resp")" owner)" == '"mailer"' ]] || fail "managed site owner: $resp"
+ev="$(wait_event "$last" certificate.issued m.test)"
+[[ "$(jget "$ev" data.generation)" == 1 ]] || fail "managed site export generation: $ev"
+[[ "$(issuer m.test)" == *Pebble* ]] || fail "m.test is not served with a certificate from the test CA"
+[[ "$(served_key_type m.test)" == ecdsa-p256 ]] || fail "m.test key type"
+[[ "$(meta m.test names)" == *mta-sts.m.test* ]] || fail "m.test certificate names: $(meta m.test names)"
+expect_https m.test /.well-known/mta-sts.txt 200 "version: STSv1"
+expect_https mta-sts.m.test /.well-known/mta-sts.txt 200 "version: STSv1"
+expect_https m.test '/u/abc?x=1' 200 "mailer u: /u/abc?x=1"
+expect_https m.test /robots.txt 200 "Disallow: /"
+out="$(HDR=1 https_get m.test '/other?q=1')"
+[[ "$out" == *"HTTP/2 302"* && "$out" == *"location: https://example.com/other?q=1"* ]] || fail "m.test default redirect: $out"
+# A client's own X-Real-IP and Forwarded do not reach the upstream.
+out="$("${COMPOSE[@]}" exec -T proxy curl -sk --resolve m.test:443:127.0.0.1 -H 'X-Real-IP: 6.6.6.6' \
+    -H 'Forwarded: for=6.6.6.6' https://m.test/u/h)"
+[[ "$out" == *"xri=127.0.0.1 fwd="* ]] || fail "managed route forwarding headers: $out"
+http80="$("${COMPOSE[@]}" exec -T proxy curl -s -o /dev/null -w '%{http_code} %{redirect_url}' -H 'Host: m.test' http://127.0.0.1/x)"
+[[ "$http80" == "302 https://m.test/x" ]] || fail "m.test port 80: $http80"
+view="$(body_of "$(mailer GET /v1/sites/m.test)")"
+[[ "$(jget "$view" source)" == '"managed"' && "$(jget "$view" site.http.routes.1.path)" == '"/u/"' \
+    && "$(jget "$view" certificate.state)" == '"valid"' ]] || fail "managed site view: $view"
+
+# Ownership and refusals.
+expect_status 403 "$(api "$OTHER_TOKEN" PUT /v1/sites/m.test --data-binary '{}')" "another client's site"
+expect_status 403 "$(api "$OTHER_TOKEN" DELETE /v1/sites/m.test)" "deleting another client's site"
+expect_status 403 "$(api "$OTHER_TOKEN" POST /v1/certificates/m.test/renew)" "renewing another client's site"
+expect_status 422 "$(api "$OTHER_TOKEN" PUT /v1/sites/n.test --data-binary \
+    '{"http": {"default": {"action": "upstream", "upstream": "http://mailer:8082"}}}')" "an upstream the client may not use"
+expect_status 409 "$(put_site a.test '{}')" "a site from the environment"
+expect_status 409 "$(put_site n.test '{"aliases": ["www.a.test"]}')" "an alias from the environment"
+expect_status 409 "$(put_site n.test '{"aliases": ["mta-sts.m.test"]}')" "another managed site's alias"
+expect_status 422 "$(put_site n.test '{"http": {"routes": [{"path": "/x", "upstream": "http://evil:80"}]}}')" "a foreign upstream"
+expect_status 400 "$(put_site n.test 'not json')" "a body that is not JSON"
+px test -e /ssl/n.test && fail "refused requests left files behind"
+
+# Default actions on a second site, and an invalid update that changes nothing.
+expect_status 202 "$(put_site n.test '{"http": {"default": {"action": "placeholder"}, "robots": "allow"}}')" "placeholder site"
+wait_event "$last" certificate.issued n.test >/dev/null
+expect_https n.test / 200 "<!doctype html><title></title>"
+expect_https n.test /robots.txt 200 "Disallow:"
+expect_status 422 "$(put_site n.test '{"http": {"default": {"action": "status", "status": 302}}}')" "an invalid update"
+expect_https n.test / 200 "<!doctype html><title></title>"
+expect_status 200 "$(put_site n.test '{"http": {"default": {"action": "status", "status": 410}}}')" "status default"
+expect_https n.test /x 410 ""
+expect_status 200 "$(put_site n.test '{"http": {"default": {"action": "upstream", "upstream": "http://mailer:8082"}}}')" "upstream default"
+expect_https n.test '/zzz?a=b' 200 "mailer root: /zzz?a=b"
+
+# The owner may renew its managed site; the key is kept.
+m_spki="$(meta m.test spki_sha256)"
+last="$(jget "$(body_of "$(mailer GET '/v1/events?after=0')")" last_id)"
+expect_status 202 "$(mailer POST /v1/certificates/mta-sts.m.test/renew)" "renewal of a managed site by its owner"
+ev="$(wait_event "$last" certificate.issued m.test)"
+[[ "$(jget "$ev" data.key_changed)" == false && "$(meta m.test spki_sha256)" == "$m_spki" ]] || fail "managed renewal: $ev"
+
+# Managed sites survive a restart. A stored site that no longer fits (here an
+# upstream its owner may not use) is left out and reported; the rest start.
+px sh -c 'printf "%s\n" "{\"host\": \"bad.test\", \"owner\": \"mailer\", \"created_at\": 1, \"site\": {\"http\": {\"default\": {\"action\": \"upstream\", \"upstream\": \"http://evil:80\"}}}}" > /ssl/managed-sites/bad.test.json'
+"${API_ENV[@]}" "${COMPOSE[@]}" restart proxy >/dev/null
+wait_ready 3
+expect_https m.test /.well-known/mta-sts.txt 200 "version: STSv1"
+expect_https n.test '/zzz' 200 "mailer root: /zzz"
+[[ "$(jget "$(body_of "$(mailer GET /v1/sites/n.test)")" active)" == true ]] || fail "n.test not active after the restart"
+bad="$(body_of "$(mailer GET /v1/sites/bad.test)")"
+[[ "$(jget "$bad" active)" == false && "$(jget "$bad" problem)" == *"not among this client's upstreams"* ]] \
+    || fail "a stored site that no longer fits should be reported inactive: $bad"
+# The startup jobs of the restored sites find their certificates (their
+# settings were written before the scheduler started).
+for _ in $(seq 60); do
+    logs="$("${COMPOSE[@]}" logs proxy 2>&1)"
+    [[ "$logs" == *"n.test: [nginx-auto-tls-proxy] Valid LE cert already present for n.test"* \
+        && "$logs" == *"m.test: [nginx-auto-tls-proxy] Valid LE cert already present for m.test"* ]] && break
+    sleep 1
+done
+[[ "$logs" == *"Valid LE cert already present for m.test"* && "$logs" == *"Valid LE cert already present for n.test"* ]] \
+    || fail "the restored managed sites' startup jobs did not deploy their certificates"
+[[ "$logs" == *"managed site bad.test not restored"* ]] || fail "the left-out site should be logged"
+px test -e /etc/nginx/conf.d/nginx-auto-tls-proxy-managed_bad.test.conf && fail "a left-out site got a configuration"
+expect_status 200 "$(mailer DELETE '/v1/sites/bad.test?purge=true')" "removing and purging an inactive site"
+px test -e /ssl/managed-sites/bad.test.json && fail "purge should forget the site record"
+px test -e /ssl/managed-sites/deleted/bad.test.json && fail "purge should not keep a deleted record"
+
+# Removal keeps the certificate for the grace period; purge drops it.
+served_spki() {
+    px sh -c "openssl x509 -in /ssl/$1/ssl.crt -noout -pubkey | openssl pkey -pubin -outform der | sha256sum"
+}
+n_spki="$(served_spki n.test)"
+last="$(jget "$(body_of "$(mailer GET '/v1/events?after=0')")" last_id)"
+expect_status 200 "$(mailer DELETE /v1/sites/n.test)" "removing a managed site"
+wait_event "$last" site.removed n.test >/dev/null
+https_get n.test / >/dev/null 2>&1 && fail "a removed site still answers"
+px test -f /ssl/letsencrypt/config/renewal/n.test.conf || fail "the lineage of a removed site should be kept"
+px test -f /ssl/managed-sites/deleted/n.test.json || fail "the removed site should be remembered for the grace period"
+expect_status 404 "$(mailer GET /v1/sites/n.test)" "a removed site"
+# Another client taking the name within the grace period starts afresh: the
+# first client's certificate and key are purged, not handed over.
+expect_status 202 "$(api "$OTHER_TOKEN" PUT /v1/sites/n.test --data-binary '{"http": {"default": {"action": "placeholder"}}}')" \
+    "another client creating a removed site's name"
+wait_event "$last" certificate.issued n.test >/dev/null
+[[ "$(served_spki n.test)" != "$n_spki" ]] || fail "another client's site inherited the removed site's key"
+logs="$("${COMPOSE[@]}" logs proxy 2>&1)"
+[[ "$logs" == *"purged the certificate of removed managed site n.test"* ]] || fail "the removed site's certificate should be purged"
+expect_status 403 "$(mailer DELETE '/v1/sites/n.test?purge=true')" "purging another client's site"
+expect_status 200 "$(api "$OTHER_TOKEN" DELETE /v1/sites/n.test)" "removing a managed site"
+expect_status 200 "$(api "$OTHER_TOKEN" DELETE '/v1/sites/n.test?purge=true')" "purging a removed site"
+px test -e /ssl/n.test && fail "purge should remove the served certificate"
+px test -e /ssl/letsencrypt/config/renewal/n.test.conf && fail "purge should remove the lineage"
+px test -e /ssl/managed-sites/deleted/n.test.json && fail "purge should forget the removed site"
+expect_https m.test /.well-known/mta-sts.txt 200 "version: STSv1"
 
 printf 'acme smoke test passed\n'

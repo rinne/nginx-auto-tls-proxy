@@ -21,7 +21,7 @@ warn() { printf '[nginx-auto-tls-proxy] WARNING: %s\n' "$*" >&2; }
 die() { printf '[nginx-auto-tls-proxy] ERROR: %s\n' "$*" >&2; exit 1; }
 
 usage() {
-    die "usage: natp-certbot startup <name> | issue <name> | renew <name> [--force] [--new-key] | sync-reuse <name>"
+    die "usage: natp-certbot startup <name> | issue <name> | renew <name> [--force] [--new-key] | sync-reuse <name> | delete <name>"
 }
 
 [[ $# -ge 2 ]] || usage
@@ -29,6 +29,14 @@ cmd="$1"
 name="$2"
 shift 2
 [[ "$name" =~ ^[a-z0-9.-]+$ ]] || die "invalid certificate name: $name"
+
+# Forget a lineage (a purged managed site, whose settings are already gone).
+# Nothing is revoked.
+if [[ "$cmd" == "delete" ]]; then
+    [[ -f "$CERTBOT_CONFIG_DIR/renewal/$name.conf" ]] || exit 0
+    exec certbot delete --non-interactive --cert-name "$name" --config-dir "$CERTBOT_CONFIG_DIR" \
+        --work-dir "$CERTBOT_WORK_DIR" --logs-dir "$CERTBOT_LOGS_DIR"
+fi
 settings="$CERT_SETTINGS_DIR/$name"
 [[ -f "$settings" ]] || die "no certificate settings for $name"
 
