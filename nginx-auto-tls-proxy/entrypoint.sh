@@ -11,6 +11,10 @@ warn() { echo "[nginx-auto-tls-proxy] WARNING: $*" >&2; }
 err()  { echo "[nginx-auto-tls-proxy] ERROR: $*" >&2; }
 die()  { err "$*"; exit 1; }
 
+# Paths and helpers shared with natp-certbot and natp-cert-export.
+# shellcheck source=lib/certlib.sh
+source /usr/local/lib/nginx-auto-tls-proxy/certlib.sh
+
 trim_spaces() {
     local value="$1"
     value="${value#"${value%%[![:space:]]*}"}"
@@ -297,6 +301,11 @@ cert_source() {
     [[ -f "$cert" ]] || { printf 'missing'; return 0; }
     if openssl x509 -in "$cert" -noout -issuer 2>/dev/null | grep -qi "Let's Encrypt"; then
         printf 'letsencrypt'
+    elif [[ "$(openssl x509 -in "$cert" -noout -subject_hash 2>/dev/null)" \
+            != "$(openssl x509 -in "$cert" -noout -issuer_hash 2>/dev/null)" ]]; then
+        # Issued by another CA: a private ACME server (LETSENCRYPT_SERVER) or
+        # a certificate placed in /ssl/<site>/ by hand.
+        printf 'ca'
     else
         printf 'self-signed'
     fi
@@ -345,7 +354,8 @@ for _setting in \
     PROXY_RESOLVER PROXY_RESOLVER_VALID \
     HSTS_MAX_AGE OCSP_STAPLING STRICT_SNI STATIC_FALLBACK_PAGES \
     LETSENCRYPT_EMAIL LETSENCRYPT_DISABLE LETSENCRYPT_STAGING \
-    LETSENCRYPT_RENEW_INTERVAL_SECONDS LE_RENEW_BEFORE_DAYS \
+    LETSENCRYPT_SERVER LETSENCRYPT_RENEW_INTERVAL_SECONDS LE_RENEW_BEFORE_DAYS \
+    REUSE_CERT_KEYS CERT_KEY_TYPE CERT_EXPORT_DIR CERT_EXPORT_SITES CERT_EXPORT_GID \
     PHP_MEMORY_LIMIT PHP_MAX_EXECUTION_TIME PHP_FPM_PROFILE \
     DRY_RUN; do
     [[ -n "${!_setting+isset}" ]] && printf -v "$_setting" '%s' "$(trim_spaces "${!_setting}")"
@@ -809,6 +819,13 @@ is_safe_duration "$PROXY_SEND_TIMEOUT" || die "PROXY_SEND_TIMEOUT must look like
 is_positive_int "$LETSENCRYPT_RENEW_INTERVAL_SECONDS" || die "LETSENCRYPT_RENEW_INTERVAL_SECONDS must be a positive integer"
 is_positive_int "$LE_RENEW_BEFORE_DAYS" || die "LE_RENEW_BEFORE_DAYS must be a positive integer"
 LE_RENEW_BEFORE_SECONDS=$((LE_RENEW_BEFORE_DAYS * 86400))
+if [[ -n "${LETSENCRYPT_SERVER:-}" ]]; then
+    if [[ "$LETSENCRYPT_SERVER" != https://* ]] || ! is_safe_url "$LETSENCRYPT_SERVER"; then
+        die "LETSENCRYPT_SERVER must be an https:// ACME directory URL; got: $LETSENCRYPT_SERVER"
+    fi
+    [[ "${LETSENCRYPT_STAGING:-0}" == "1" ]] \
+        && die "LETSENCRYPT_SERVER and LETSENCRYPT_STAGING=1 both choose the ACME server; set only one"
+fi
 
 is_php_memory_limit "$PHP_MEMORY_LIMIT" || die "PHP_MEMORY_LIMIT must look like 128M, 256M, 1G, or -1; got: $PHP_MEMORY_LIMIT"
 is_non_negative_int "$PHP_MAX_EXECUTION_TIME" || die "PHP_MAX_EXECUTION_TIME must be a non-negative integer (0 = unlimited); got: $PHP_MAX_EXECUTION_TIME"
@@ -972,6 +989,101 @@ if [[ ${#ROBOTS_MAP[@]} -gt 0 ]]; then
     printf 'User-agent: *\nDisallow: /\n' > "$ROBOTS_DIR/deny/robots.txt"
     printf 'User-agent: *\nDisallow:\n' > "$ROBOTS_DIR/allow/robots.txt"
     chmod 644 "$ROBOTS_DIR/deny/robots.txt" "$ROBOTS_DIR/allow/robots.txt"
+fi
+
+# Certificate settings: REUSE_CERT_KEYS, CERT_KEY_TYPE and CERT_EXPORT_*.
+# Hosts may be aliases and resolve to the owning site, whose certificate also
+# covers the alias. Unset, none of them changes anything.
+#
+# cert_site_list <var> <map>: '*' selects every site, otherwise a comma list.
+cert_site_list() {
+    local var="$1" value="${!1:-}"
+    local -n _cs_map="$2"
+    local _cs_p _cs_host _cs_site
+    if [[ "$value" == "*" ]]; then
+        for _cs_site in "${ALL_SITES[@]}"; do
+            _cs_map["$_cs_site"]=1
+        done
+        return 0
+    fi
+    [[ "$value" == *"*"* ]] \
+        && die "$var '*' selects every site and cannot be combined with other entries; got: $value"
+    split_list ',' "$value" _parts
+    for _cs_p in "${_parts[@]}"; do
+        _cs_host="$(lower "$(trim_spaces "$_cs_p")")"
+        [[ -z "$_cs_host" ]] && continue
+        require_hostname "$_cs_host" "$var"
+        [[ "${SERVER_NAME_OWNER["$_cs_host"]+isset}" == "isset" ]] \
+            || die "$var host must be a configured site or alias: $_cs_host"
+        _cs_map["${SERVER_NAME_OWNER["$_cs_host"]}"]=1
+    done
+}
+
+# REUSE_CERT_KEYS: unset or 0 = off (a new key at every renewal), 1 or '*' =
+# every site, otherwise a list of sites. Once set, every site's choice is
+# passed to certbot explicitly, so taking a site off the list turns reuse off.
+declare -A CERT_REUSE_MAP=()
+CERT_REUSE_EXPLICIT=0
+case "${REUSE_CERT_KEYS:-}" in
+    ""|0) ;;
+    1) REUSE_CERT_KEYS="*" ;;
+esac
+if [[ -n "${REUSE_CERT_KEYS:-}" ]]; then
+    CERT_REUSE_EXPLICIT=1
+    [[ "$REUSE_CERT_KEYS" != "0" ]] && cert_site_list REUSE_CERT_KEYS CERT_REUSE_MAP
+fi
+
+# CERT_KEY_TYPE: an optional default type and optional host:type entries,
+# e.g. "ecdsa-p384" or "ecdsa-p256,old.example.com:rsa-2048". Unset leaves the
+# choice to certbot (ECDSA P-256 for new certificates).
+declare -A CERT_KEY_TYPE_MAP=()
+CERT_KEY_TYPE_DEFAULT=""
+if [[ -n "${CERT_KEY_TYPE:-}" ]]; then
+    split_list ',' "$CERT_KEY_TYPE" _parts
+    for _p in "${_parts[@]}"; do
+        _p="$(lower "$(trim_spaces "$_p")")"
+        [[ -z "$_p" ]] && continue
+        if [[ "$_p" == *:* ]]; then
+            _kt_host="$(trim_spaces "${_p%%:*}")"
+            _kt_type="$(trim_spaces "${_p#*:}")"
+            require_hostname "$_kt_host" CERT_KEY_TYPE
+            [[ "${SERVER_NAME_OWNER["$_kt_host"]+isset}" == "isset" ]] \
+                || die "CERT_KEY_TYPE host must be a configured site or alias: $_kt_host"
+            is_cert_key_type "$_kt_type" \
+                || die "CERT_KEY_TYPE for $_kt_host must be one of ecdsa-p256, ecdsa-p384, rsa-2048, rsa-3072, rsa-4096; got: $_kt_type"
+            CERT_KEY_TYPE_MAP["${SERVER_NAME_OWNER["$_kt_host"]}"]="$_kt_type"
+        else
+            is_cert_key_type "$_p" \
+                || die "CERT_KEY_TYPE must be one of ecdsa-p256, ecdsa-p384, rsa-2048, rsa-3072, rsa-4096 (optionally host:type entries); got: $_p"
+            [[ -n "$CERT_KEY_TYPE_DEFAULT" ]] \
+                && die "CERT_KEY_TYPE has more than one default type: $CERT_KEY_TYPE_DEFAULT and $_p"
+            CERT_KEY_TYPE_DEFAULT="$_p"
+        fi
+    done
+fi
+site_key_type() {
+    printf '%s' "${CERT_KEY_TYPE_MAP["$1"]:-$CERT_KEY_TYPE_DEFAULT}"
+}
+
+# CERT_EXPORT_DIR / CERT_EXPORT_SITES / CERT_EXPORT_GID: export the listed
+# sites' CA-issued certificates for co-located consumers.
+declare -A CERT_EXPORT_MAP=()
+CERT_EXPORT_GID="${CERT_EXPORT_GID:-0}"
+if [[ -n "${CERT_EXPORT_DIR:-}" ]]; then
+    CERT_EXPORT_DIR="${CERT_EXPORT_DIR%/}"
+    if [[ -z "$CERT_EXPORT_DIR" || "$CERT_EXPORT_DIR/" == *"/../"* || "$CERT_EXPORT_DIR/" == *"/./"* ]] \
+            || ! is_safe_path "$CERT_EXPORT_DIR"; then
+        die "CERT_EXPORT_DIR must be an absolute path; got: $CERT_EXPORT_DIR"
+    fi
+    [[ "$CERT_EXPORT_DIR" == "/ssl" || "$CERT_EXPORT_DIR" == /ssl/* ]] \
+        && die "CERT_EXPORT_DIR must not be inside /ssl, which holds certbot's account key; use a volume of its own"
+    if [[ ! "$CERT_EXPORT_GID" =~ ^[0-9]{1,10}$ ]] || (( 10#$CERT_EXPORT_GID > 2147483647 )); then
+        die "CERT_EXPORT_GID must be a numeric group id; got: $CERT_EXPORT_GID"
+    fi
+    CERT_EXPORT_GID=$((10#$CERT_EXPORT_GID))
+    [[ -n "${CERT_EXPORT_SITES:-}" ]] && cert_site_list CERT_EXPORT_SITES CERT_EXPORT_MAP
+elif [[ -n "${CERT_EXPORT_SITES:-}" ]]; then
+    die "CERT_EXPORT_SITES needs CERT_EXPORT_DIR, the directory to export to"
 fi
 
 # `reuseport` may appear on only one listen directive per address:port, and QUIC
@@ -1474,7 +1586,11 @@ print_startup_summary() {
         site_has_http3 "$site" && _h3_info=" http3=on"
         local _robots_info=""
         [[ -n "${ROBOTS_MAP["$site"]:-}" ]] && _robots_info=" robots=${ROBOTS_MAP["$site"]}"
-        log "  $site mode=$mode aliases=${aliases:-<none>} target=$target cert=$(cert_source "$site")${_port_info}${_rw_info}${_ip_info}${_sp_info}${_h3_info}${_robots_info}"
+        local _key_info=""
+        [[ -n "$(site_key_type "$site")" ]] && _key_info=" key-type=$(site_key_type "$site")"
+        [[ "${CERT_REUSE_MAP["$site"]+isset}" == "isset" ]] && _key_info="$_key_info reuse-key=on"
+        [[ "${CERT_EXPORT_MAP["$site"]+isset}" == "isset" ]] && _key_info="$_key_info export=on"
+        log "  $site mode=$mode aliases=${aliases:-<none>} target=$target cert=$(cert_source "$site")${_port_info}${_rw_info}${_ip_info}${_sp_info}${_h3_info}${_robots_info}${_key_info}"
     done
 }
 
@@ -1563,6 +1679,39 @@ FPMEOF
 rm -f /etc/nginx/conf.d/nginx-auto-tls-proxy-*.conf
 rm -f /etc/nginx/stream.d/nginx-auto-tls-proxy-*.conf
 mkdir -p /etc/nginx/stream.d
+
+# Per-certificate settings for natp-certbot and natp-cert-export, which run
+# from certbot's deploy hook as well, where this script's variables are gone.
+write_cert_settings() {
+    rm -rf "$CERT_RUN_DIR"
+    mkdir -p "$CERT_SETTINGS_DIR"
+    local site reuse names alias
+    for site in "${ALL_SITES[@]}"; do
+        names="$site"
+        for alias in $(site_aliases "$site"); do
+            names+=" $alias"
+        done
+        reuse=0
+        [[ "${CERT_REUSE_MAP["$site"]+isset}" == "isset" ]] && reuse=1
+        {
+            printf 'domains=%s\n' "$names"
+            printf 'key_type=%s\n' "$(site_key_type "$site")"
+            printf 'reuse_key=%s\n' "$reuse"
+            printf 'reuse_explicit=%s\n' "$CERT_REUSE_EXPLICIT"
+            printf 'export=%s\n' "$([[ "${CERT_EXPORT_MAP["$site"]+isset}" == "isset" ]] && echo 1 || echo 0)"
+            printf 'source=env\n'
+        } > "$CERT_SETTINGS_DIR/$site"
+    done
+    {
+        printf 'email=%s\n' "${LETSENCRYPT_EMAIL:-}"
+        printf 'server=%s\n' "${LETSENCRYPT_SERVER:-}"
+        printf 'staging=%s\n' "$([[ "${LETSENCRYPT_STAGING:-0}" == "1" ]] && echo 1 || echo 0)"
+    } > "$CERTBOT_CONF"
+    if [[ -n "${CERT_EXPORT_DIR:-}" ]]; then
+        printf 'dir=%s\ngid=%s\n' "$CERT_EXPORT_DIR" "$CERT_EXPORT_GID" > "$CERT_EXPORT_CONF"
+    fi
+}
+write_cert_settings
 
 cat > /etc/nginx/conf.d/nginx-auto-tls-proxy-00-default.conf <<NGINXEOF
 server {
@@ -1697,49 +1846,32 @@ trap 'nginx -s reload' SIGHUP
 
 sleep 2
 
-CERTBOT_BASE_DIR="/ssl/letsencrypt"
-CERTBOT_CONFIG_DIR="$CERTBOT_BASE_DIR/config"
-CERTBOT_WORK_DIR="$CERTBOT_BASE_DIR/work"
-CERTBOT_LOGS_DIR="$CERTBOT_BASE_DIR/logs"
-
 if [[ -n "${LETSENCRYPT_EMAIL:-}" && "${LETSENCRYPT_DISABLE:-0}" != "1" ]]; then
     log "Let's Encrypt enabled (email: $LETSENCRYPT_EMAIL)"
     mkdir -p "$CERTBOT_CONFIG_DIR" "$CERTBOT_WORK_DIR" "$CERTBOT_LOGS_DIR"
 
-    _cb_args=(
-        "--non-interactive"
-        "--agree-tos"
-        "--email" "$LETSENCRYPT_EMAIL"
-        "--webroot" "-w" "/var/www/acme"
-        "--config-dir" "$CERTBOT_CONFIG_DIR"
-        "--work-dir" "$CERTBOT_WORK_DIR"
-        "--logs-dir" "$CERTBOT_LOGS_DIR"
-        "--deploy-hook" "/usr/local/bin/certbot-deploy.sh"
-    )
-    [[ "${LETSENCRYPT_STAGING:-0}" == "1" ]] && {
-        _cb_args+=("--staging")
-        log "Using LE staging server"
-    }
+    [[ "${LETSENCRYPT_STAGING:-0}" == "1" ]] && log "Using LE staging server"
+    [[ -n "${LETSENCRYPT_SERVER:-}" ]] && log "Using ACME server $LETSENCRYPT_SERVER"
 
     for _site in "${ALL_SITES[@]}"; do
-        _domains=("-d" "$_site")
-        for _alias in $(site_aliases "$_site"); do
-            _domains+=("-d" "$_alias")
-        done
+        # A changed REUSE_CERT_KEYS is recorded for the lineage's next renewal.
+        natp-certbot sync-reuse "$_site" || warn "Could not record the key reuse choice for $_site"
 
+        # A current certificate is deployed as it is, unless CERT_KEY_TYPE now
+        # asks for another key type: then certbot issues it again at once.
+        _want_type="$(site_key_type "$_site")"
         if le_cert_current_for_site "$_site"; then
-            log "Valid LE cert already present for $_site; deploying existing lineage"
-            deploy_existing_le_cert "$_site" || warn "Could not deploy existing LE cert for $_site"
-            continue
+            _have_type="$(key_type_of "$CERTBOT_CONFIG_DIR/live/$_site/privkey.pem")"
+            if [[ -z "$_want_type" || "$_have_type" == "$_want_type" ]]; then
+                log "Valid LE cert already present for $_site; deploying existing lineage"
+                deploy_existing_le_cert "$_site" || warn "Could not deploy existing LE cert for $_site"
+                continue
+            fi
+            log "LE cert for $_site has a ${_have_type:-different} key; CERT_KEY_TYPE asks for $_want_type"
         fi
 
-        log "Requesting or updating LE cert for $_site (${_domains[*]})"
-        certbot certonly \
-            "${_cb_args[@]}" \
-            "--cert-name" "$_site" \
-            "--keep-until-expiring" \
-            "--expand" \
-            "${_domains[@]}" || warn "LE cert request failed for $_site; self-signed cert remains in use"
+        log "Requesting or updating LE cert for $_site ($(read_setting "$CERT_SETTINGS_DIR/$_site" domains))"
+        natp-certbot issue "$_site" || warn "LE cert request failed for $_site; self-signed cert remains in use"
     done
 
     (
@@ -1758,6 +1890,12 @@ if [[ -n "${LETSENCRYPT_EMAIL:-}" && "${LETSENCRYPT_DISABLE:-0}" != "1" ]]; then
 elif [[ -n "${LETSENCRYPT_EMAIL:-}" ]]; then
     log "Let's Encrypt disabled by LETSENCRYPT_DISABLE=1"
 fi
+
+# Export what is in place now; the deploy hook exports every renewal from here
+# on. A no-op for certificates that are unchanged since their last export.
+for _site in "${!CERT_EXPORT_MAP[@]}"; do
+    natp-cert-export "$_site" || warn "Export of the certificate for $_site failed"
+done
 
 log "nginx-auto-tls-proxy ready."
 if [[ -n "$PHP_FPM_PID" ]]; then

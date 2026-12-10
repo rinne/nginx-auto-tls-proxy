@@ -1405,6 +1405,87 @@ true
 ' | grep -q 'Unsafe REAL_IP_FROM value' \
     || { printf 'FAIL: should reject an unsafe REAL_IP_FROM value\n'; exit 1; }
 
+# --- Certificate settings: REUSE_CERT_KEYS, CERT_KEY_TYPE, CERT_EXPORT_* (DRY_RUN) ---
+# The settings reach natp-certbot and natp-cert-export through the files under
+# /etc/nginx-auto-tls-proxy/certs. Hosts may be aliases. Issuance itself is
+# covered by tests/smoke-acme.sh against Pebble.
+cert_settings_log="$(docker run --rm -e DRY_RUN=1 \
+    -e STATIC_SITES="a.local,b.local" \
+    -e PROXY_SITES="p.local:http://127.0.0.1:3000/" \
+    -e SITE_ALIASES="a.local:www.a.local" \
+    -e REUSE_CERT_KEYS=" www.a.local " \
+    -e CERT_KEY_TYPE="ecdsa-p384, b.local : rsa-4096" \
+    -e CERT_EXPORT_DIR="/export/" \
+    -e CERT_EXPORT_SITES="*" \
+    -e CERT_EXPORT_GID="1000" \
+    --entrypoint bash "$PORT_IMG" -c '
+/entrypoint.sh 2>&1 || exit 1
+d=/etc/nginx-auto-tls-proxy/certs
+echo "--- a"; cat $d/sites/a.local
+echo "--- b"; cat $d/sites/b.local
+echo "--- export"; cat $d/export.conf
+')" || { printf 'FAIL: certificate settings were rejected\n%s\n' "$cert_settings_log"; exit 1; }
+for want in \
+    'a.local mode=static .* key-type=ecdsa-p384 reuse-key=on export=on' \
+    'b.local mode=static .* key-type=rsa-4096 export=on' \
+    'p.local mode=proxy .* key-type=ecdsa-p384 export=on' \
+    '^domains=a.local www.a.local$' '^key_type=ecdsa-p384$' '^reuse_key=1$' '^reuse_explicit=1$' \
+    '^key_type=rsa-4096$' '^reuse_key=0$' '^export=1$' '^source=env$' \
+    '^dir=/export$' '^gid=1000$'; do
+    grep -q -- "$want" <<< "$cert_settings_log" \
+        || { printf 'FAIL: certificate settings: expected %s\n%s\n' "$want" "$cert_settings_log"; exit 1; }
+done
+grep -q 'b.local mode=static .*reuse-key=on' <<< "$cert_settings_log" \
+    && { printf 'FAIL: b.local is not in REUSE_CERT_KEYS\n'; exit 1; }
+
+# Unset, the settings record nothing beyond the domains: no key type, no
+# explicit reuse choice, no export.
+cert_unset_log="$(docker run --rm -e DRY_RUN=1 -e STATIC_SITES="a.local" \
+    --entrypoint bash "$PORT_IMG" -c '
+/entrypoint.sh >/dev/null 2>&1 || exit 1
+cat /etc/nginx-auto-tls-proxy/certs/sites/a.local
+test -e /etc/nginx-auto-tls-proxy/certs/export.conf && echo "export.conf exists"
+true
+')" || { printf 'FAIL: dry run without certificate settings\n'; exit 1; }
+[ "$cert_unset_log" = "$(printf 'domains=a.local\nkey_type=\nreuse_key=0\nreuse_explicit=0\nexport=0\nsource=env')" ] \
+    || { printf 'FAIL: unset certificate settings recorded:\n%s\n' "$cert_unset_log"; exit 1; }
+
+# REUSE_CERT_KEYS=1 means every site; 0 is an explicit "off" for every site.
+for reuse in 1 0; do
+    reuse_log="$(docker run --rm -e DRY_RUN=1 -e STATIC_SITES="a.local,b.local" -e REUSE_CERT_KEYS="$reuse" \
+        --entrypoint bash "$PORT_IMG" -c '
+/entrypoint.sh >/dev/null 2>&1 || exit 1
+cat /etc/nginx-auto-tls-proxy/certs/sites/a.local /etc/nginx-auto-tls-proxy/certs/sites/b.local
+')" || { printf 'FAIL: REUSE_CERT_KEYS=%s was rejected\n' "$reuse"; exit 1; }
+    [ "$(grep -c "^reuse_key=$reuse\$" <<< "$reuse_log")" = 2 ] && [ "$(grep -c '^reuse_explicit=1$' <<< "$reuse_log")" = 2 ] \
+        || { printf 'FAIL: REUSE_CERT_KEYS=%s should apply to both sites:\n%s\n' "$reuse" "$reuse_log"; exit 1; }
+done
+
+# Negative: invalid values stop the container with a clear message.
+cert_neg() {
+    local expect="$1"
+    shift
+    local out
+    out="$(docker run --rm -e DRY_RUN=1 -e STATIC_SITES="a.local" "$@" "$PORT_IMG" 2>&1)" \
+        && { printf 'FAIL: should have been rejected: %s\n' "$*"; exit 1; }
+    grep -qF -- "$expect" <<< "$out" \
+        || { printf 'FAIL: expected "%s" for %s, got:\n%s\n' "$expect" "$*" "$out"; exit 1; }
+}
+cert_neg 'CERT_KEY_TYPE must be one of' -e CERT_KEY_TYPE="ecdsa-p521"
+cert_neg 'CERT_KEY_TYPE for a.local must be one of' -e CERT_KEY_TYPE="a.local:ed25519"
+cert_neg 'CERT_KEY_TYPE host must be a configured site or alias: nope.local' -e CERT_KEY_TYPE="nope.local:rsa-2048"
+cert_neg 'CERT_KEY_TYPE has more than one default type' -e CERT_KEY_TYPE="ecdsa-p256,rsa-2048"
+cert_neg "REUSE_CERT_KEYS '*' selects every site" -e REUSE_CERT_KEYS="*,a.local"
+cert_neg 'REUSE_CERT_KEYS host must be a configured site or alias: nope.local' -e REUSE_CERT_KEYS="nope.local"
+cert_neg 'CERT_EXPORT_SITES needs CERT_EXPORT_DIR' -e CERT_EXPORT_SITES="a.local"
+cert_neg 'CERT_EXPORT_DIR must not be inside /ssl' -e CERT_EXPORT_DIR="/ssl/export"
+cert_neg 'CERT_EXPORT_DIR must be an absolute path' -e CERT_EXPORT_DIR="export"
+cert_neg 'CERT_EXPORT_DIR must be an absolute path' -e CERT_EXPORT_DIR="/export/../etc"
+cert_neg 'CERT_EXPORT_GID must be a numeric group id' -e CERT_EXPORT_DIR="/export" -e CERT_EXPORT_GID="mail"
+cert_neg 'LETSENCRYPT_SERVER must be an https:// ACME directory URL' -e LETSENCRYPT_SERVER="http://acme.local/dir"
+cert_neg 'LETSENCRYPT_SERVER and LETSENCRYPT_STAGING=1 both choose the ACME server' \
+    -e LETSENCRYPT_SERVER="https://acme.local/dir" -e LETSENCRYPT_STAGING=1
+
 # --- Negative: plain image must reject STATIC_PHP_SITES with a clear error. ---
 NEG_COMPOSE_FILE="$TMP_DIR/docker-compose-php-negative.yaml"
 cat > "$NEG_COMPOSE_FILE" <<EOF

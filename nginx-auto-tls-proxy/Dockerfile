@@ -105,10 +105,14 @@ RUN mkdir -p \
 COPY nginx.conf        /etc/nginx/nginx.conf
 COPY entrypoint.sh     /entrypoint.sh
 COPY certbot-deploy.sh /usr/local/bin/certbot-deploy.sh
+COPY natp-certbot      /usr/local/bin/natp-certbot
+COPY natp-cert-export  /usr/local/bin/natp-cert-export
+COPY lib/certlib.sh    /usr/local/lib/nginx-auto-tls-proxy/certlib.sh
 COPY healthcheck.sh    /usr/local/bin/healthcheck.sh
 COPY php/              /opt/nginx-auto-tls-proxy/php-templates/
 
-RUN chmod +x /entrypoint.sh /usr/local/bin/certbot-deploy.sh /usr/local/bin/healthcheck.sh
+RUN chmod +x /entrypoint.sh /usr/local/bin/certbot-deploy.sh /usr/local/bin/healthcheck.sh \
+        /usr/local/bin/natp-certbot /usr/local/bin/natp-cert-export
 
 RUN if [ "$WITH_PHP" = "1" ]; then \
         cp /opt/nginx-auto-tls-proxy/php-templates/php-fpm.conf    "/etc/php${PHP_TRACK}/php-fpm.conf" ; \

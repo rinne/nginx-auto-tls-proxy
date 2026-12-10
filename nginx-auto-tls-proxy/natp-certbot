@@ -1,0 +1,153 @@
+#!/bin/bash
+# natp-certbot: runs certbot for one certificate with the settings the
+# entrypoint (or the management API) recorded for it.
+#
+#   natp-certbot issue <name>                  obtain or update at startup
+#   natp-certbot renew <name> [--force] [--new-key]
+#   natp-certbot sync-reuse <name>             record the key reuse choice
+#
+# <name> is the certificate (lineage) name, which is always the primary site.
+# The settings are in $CERT_SETTINGS_DIR/<name> (domains, key_type,
+# reuse_key, reuse_explicit) and the account settings in $CERTBOT_CONF.
+set -euo pipefail
+
+# shellcheck source=lib/certlib.sh
+source /usr/local/lib/nginx-auto-tls-proxy/certlib.sh
+
+log() { printf '[nginx-auto-tls-proxy] %s\n' "$*"; }
+warn() { printf '[nginx-auto-tls-proxy] WARNING: %s\n' "$*" >&2; }
+die() { printf '[nginx-auto-tls-proxy] ERROR: %s\n' "$*" >&2; exit 1; }
+
+usage() {
+    die "usage: natp-certbot issue <name> | renew <name> [--force] [--new-key] | sync-reuse <name>"
+}
+
+[[ $# -ge 2 ]] || usage
+cmd="$1"
+name="$2"
+shift 2
+[[ "$name" =~ ^[a-z0-9.-]+$ ]] || die "invalid certificate name: $name"
+settings="$CERT_SETTINGS_DIR/$name"
+[[ -f "$settings" ]] || die "no certificate settings for $name"
+
+domains="$(read_setting "$settings" domains || true)"
+key_type="$(read_setting "$settings" key_type || true)"
+reuse_key="$(read_setting "$settings" reuse_key || true)"
+reuse_explicit="$(read_setting "$settings" reuse_explicit || true)"
+[[ -z "$key_type" ]] || is_cert_key_type "$key_type" || die "invalid key_type for $name: $key_type"
+
+renewal_conf="$CERTBOT_CONFIG_DIR/renewal/$name.conf"
+live_key="$CERTBOT_CONFIG_DIR/live/$name/privkey.pem"
+
+# certbot records the reuse choice in the lineage's renewal configuration, but
+# only when it actually renews, and `certbot reconfigure` cannot change it. So
+# a changed REUSE_CERT_KEYS is written there directly, and the lineage picks it
+# up at its next due renewal without being renewed early. A lineage that never
+# had reuse turned on is left untouched.
+sync_reuse() {
+    [[ -f "$renewal_conf" ]] || return 0
+    local want current
+    current="$(sed -n 's/^reuse_key *= *//p' "$renewal_conf" | head -n1)"
+    if [[ "$reuse_key" == "1" ]]; then
+        want=True
+    else
+        want=False
+        [[ "$current" == "True" ]] || return 0
+    fi
+    [[ "$current" == "$want" ]] && return 0
+    local tmp="$renewal_conf.natp-tmp"
+    if [[ -n "$current" ]]; then
+        sed "s/^reuse_key *= *.*/reuse_key = $want/" "$renewal_conf" > "$tmp"
+    else
+        # Options belong to [renewalparams], ahead of its [[subsections]].
+        sed "/^\[renewalparams\]/a reuse_key = $want" "$renewal_conf" > "$tmp"
+    fi
+    grep -q "^reuse_key = $want\$" "$tmp" || { rm -f "$tmp"; warn "could not record reuse_key for $name"; return 1; }
+    chmod --reference="$renewal_conf" "$tmp" 2>/dev/null || chmod 644 "$tmp"
+    mv -f "$tmp" "$renewal_conf"
+    log "Key reuse for $name set to $want (applies from its next renewal)"
+}
+
+# Options that steer the key: the type, and --new-key when reuse is on but the
+# lineage's key is of another type (certbot refuses the change otherwise).
+key_args() {
+    if [[ -n "$key_type" ]]; then
+        certbot_key_type_args "$key_type"
+        if [[ "$reuse_key" == "1" && -f "$live_key" && "$(key_type_of "$live_key")" != "$key_type" ]]; then
+            printf '%s\n' --new-key
+        fi
+    fi
+    if [[ "$reuse_explicit" == "1" ]]; then
+        if [[ "$reuse_key" == "1" ]]; then
+            printf '%s\n' --reuse-key
+        else
+            printf '%s\n' --no-reuse-key
+        fi
+    fi
+}
+
+common_args=(
+    "--config-dir" "$CERTBOT_CONFIG_DIR"
+    "--work-dir" "$CERTBOT_WORK_DIR"
+    "--logs-dir" "$CERTBOT_LOGS_DIR"
+    "--deploy-hook" "/usr/local/bin/certbot-deploy.sh"
+)
+
+case "$cmd" in
+    sync-reuse)
+        sync_reuse
+        ;;
+    issue)
+        email="$(read_setting "$CERTBOT_CONF" email || true)"
+        server="$(read_setting "$CERTBOT_CONF" server || true)"
+        staging="$(read_setting "$CERTBOT_CONF" staging || true)"
+        [[ -n "$email" ]] || die "no Let's Encrypt account email configured"
+        [[ -n "$domains" ]] || die "no domains recorded for $name"
+        args=(
+            "--non-interactive"
+            "--agree-tos"
+            "--email" "$email"
+            "--webroot" "-w" "/var/www/acme"
+            "${common_args[@]}"
+        )
+        [[ "$staging" == "1" ]] && args+=("--staging")
+        [[ -n "$server" ]] && args+=("--server" "$server")
+        # certbot notices a change between RSA and ECDSA by itself, but not one
+        # of the curve or the RSA key size, so a lineage whose key is of another
+        # type than configured is renewed outright.
+        if [[ -n "$key_type" && -f "$live_key" && "$(key_type_of "$live_key")" != "$key_type" ]]; then
+            args+=("--cert-name" "$name" "--force-renewal" "--expand")
+        else
+            args+=("--cert-name" "$name" "--keep-until-expiring" "--expand")
+        fi
+        for d in $domains; do
+            args+=("-d" "$d")
+        done
+        mapfile -t extra < <(key_args)
+        sync_reuse || true
+        exec certbot certonly "${args[@]}" "${extra[@]}"
+        ;;
+    renew)
+        force=0
+        new_key=0
+        for a in "$@"; do
+            case "$a" in
+                --force) force=1 ;;
+                --new-key) new_key=1 ;;
+                *) usage ;;
+            esac
+        done
+        [[ -f "$renewal_conf" ]] || die "no certificate lineage for $name"
+        sync_reuse || true
+        args=("--non-interactive" "--cert-name" "$name" "${common_args[@]}" "--no-random-sleep-on-renew")
+        [[ "$force" == "1" ]] && args+=("--force-renewal")
+        mapfile -t extra < <(key_args)
+        if [[ "$new_key" == "1" ]]; then
+            [[ " ${extra[*]} " == *" --new-key "* ]] || extra+=("--new-key")
+        fi
+        exec certbot renew "${args[@]}" "${extra[@]}"
+        ;;
+    *)
+        usage
+        ;;
+esac

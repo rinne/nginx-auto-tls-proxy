@@ -172,9 +172,10 @@ if [[ "${SKIP_SMOKE:-0}" != "1" ]]; then
     # ones (the buildx invocations below pass --pull for the same reason).
     echo "==> pulling base image nginx:alpine"
     docker pull nginx:alpine
-    echo "==> running smoke tests (plain + php)"
+    echo "==> running smoke tests (plain + php + acme)"
     tests/smoke.sh
     tests/smoke-php.sh
+    tests/smoke-acme.sh
 else
     echo "==> SKIP_SMOKE=1; not running smoke tests"
 fi

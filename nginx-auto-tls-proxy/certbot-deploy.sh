@@ -1,6 +1,7 @@
 #!/bin/bash
 # Certbot deploy hook. Copies renewed certs into the stable /ssl/<domain> layout
-# used by generated nginx configs, then reloads nginx when it is running.
+# used by generated nginx configs, reloads nginx when it is running, and
+# exports the certificate when CERT_EXPORT_* asks for it.
 set -uo pipefail
 
 log()  { echo "[certbot-deploy] $*"; }
@@ -36,3 +37,5 @@ if [[ -f /var/run/nginx.pid ]] && kill -0 "$(cat /var/run/nginx.pid)" 2>/dev/nul
 else
     warn "nginx is not running; cert deployed without reload"
 fi
+
+/usr/local/bin/natp-cert-export "$domain" || warn "Export of the certificate for $domain failed"

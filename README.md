@@ -15,6 +15,7 @@ Self-contained nginx reverse proxy container with automatic per-site TLS, Let's 
 - Per-site aliases and per-site SNI certificates.
 - Self-signed fallback certificates on cold start.
 - Optional Let's Encrypt issuance and renewal using HTTP-01 webroot challenges.
+- Optional key reuse across renewals, a choice of key type, and certificate export for co-located consumers such as a mail server (DANE-friendly, atomic generations).
 - HTTP to HTTPS redirects while preserving ACME challenge handling.
 - Optional HSTS, OCSP stapling, basic auth files, real-ip trust, and proxy/body tuning.
 - Dry-run mode and Docker healthcheck.
@@ -131,6 +132,12 @@ docker compose -f dc/try/docker-compose.yaml down -v
 | `LETSENCRYPT_EMAIL` | `admin@example.com` | Enables Let's Encrypt when set. |
 | `LETSENCRYPT_DISABLE` | `1` | Temporarily disables Let's Encrypt even when `LETSENCRYPT_EMAIL` is configured. |
 | `LETSENCRYPT_STAGING` | `1` | Uses the Let's Encrypt staging ACME server. |
+| `LETSENCRYPT_SERVER` | `https://acme.example.net/directory` | Optional ACME directory URL of another CA, instead of Let's Encrypt. See [Other ACME servers](#other-acme-servers-letsencrypt_server). |
+| `REUSE_CERT_KEYS` | `1` | Keep each certificate's private key across renewals: `1` or `*` for every site, or a comma-separated list of hosts. Unset or `0`: a new key at every renewal. See [Certificate Keys And Export](#certificate-keys-and-export). |
+| `CERT_KEY_TYPE` | `ecdsa-p256,old.example.com:rsa-2048` | Key type for Let's Encrypt certificates: `ecdsa-p256`, `ecdsa-p384`, `rsa-2048`, `rsa-3072` or `rsa-4096`, as a default and/or per host. Unset: certbot's default, ECDSA P-256. |
+| `CERT_EXPORT_DIR` | `/ssl-export` | Directory, normally a volume of its own, to export certificates to for other containers. See [Exporting certificates](#exporting-certificates). |
+| `CERT_EXPORT_SITES` | `mail.example.com` | Comma-separated hosts, or `*`, whose certificates are exported to `CERT_EXPORT_DIR`. |
+| `CERT_EXPORT_GID` | `1001` | Numeric group that may read the export; default `0`. |
 | `LETSENCRYPT_RENEW_INTERVAL_SECONDS` | `43200` | Renewal loop interval. |
 | `LE_RENEW_BEFORE_DAYS` | `30` | Existing LE certs are reused until this close to expiry. |
 | `DRY_RUN` | `1` | Generates config, prints the site plan, runs `nginx -t`, and exits before starting nginx/certbot. |
@@ -863,6 +870,171 @@ Before enabling Let's Encrypt, every primary hostname and alias must resolve pub
 
 The PHP variant does not change cert behavior in any way — TLS, ACME, renewal, and SNI work identically across both image tags.
 
+## Certificate Keys And Export
+
+Three optional features for Let's Encrypt certificates, made with a
+co-located mail server in mind that uses the proxy's certificates for SMTP and
+publishes DANE records for them. Unset, nothing changes: certbot makes a new
+key at every renewal, chooses the key type itself, and nothing is exported.
+
+### Keeping the key across renewals
+
+| `REUSE_CERT_KEYS` | Meaning |
+|---|---|
+| unset or `0` | A new key at every renewal (certbot's default, and the behaviour before 1.3.0). |
+| `1` or `*` | Every site keeps its key across renewals. |
+| `host[,host...]` | The listed sites keep their keys. A host may be an alias; it means its site, whose certificate covers it. |
+
+A DANE `3 1 1` record pins the certificate's key. With a new key at every
+renewal, DNS has to be updated each time or DANE-checking senders stop
+delivering; with the key kept, a routine renewal changes nothing in DNS.
+
+- A certificate that already exists picks up the setting at its **next
+  renewal**; it is not renewed early. The choice is recorded in certbot's
+  renewal configuration for the certificate at every start.
+- Taking a site off the list, or unsetting the variable, turns reuse off
+  again from the next renewal.
+- **Rotating a kept key** is a single renewal with a new key, after which the
+  new key is kept:
+
+  ```bash
+  docker compose exec proxy natp-certbot renew mail.example.com --force --new-key
+  ```
+
+  Like any forced renewal it counts against Let's Encrypt's rate limits. Make
+  sure DNS can follow first, for example with a `2 1 1` record for the
+  issuer.
+
+### Choosing the key type
+
+`CERT_KEY_TYPE` takes `ecdsa-p256`, `ecdsa-p384`, `rsa-2048`, `rsa-3072` or
+`rsa-4096`, the types Let's Encrypt accepts. A bare type is the default for
+every site and `host:type` entries set single sites, in any combination:
+
+```yaml
+CERT_KEY_TYPE: "ecdsa-p384"                           # every site
+CERT_KEY_TYPE: "old-client.example.com:rsa-2048"      # one site; the rest stay at certbot's default
+CERT_KEY_TYPE: "ecdsa-p256,old-client.example.com:rsa-2048"
+```
+
+Unset, certbot chooses: ECDSA P-256 for new certificates, and the existing
+type for renewals. When a certificate's key does not have the configured
+type, the certificate is issued again at the next start, with a new key of
+that type, even when reuse is on (the new key is then the one kept). Each such
+start counts against Let's Encrypt's limit of 5 certificates per week for the
+same set of names. The self-signed placeholders are always RSA 2048.
+
+### Exporting certificates
+
+`CERT_EXPORT_DIR` and `CERT_EXPORT_SITES` export the certificates of the
+listed sites (or `*` for all) to a directory, normally a volume of its own
+that consumers mount read-only. `/ssl` itself, with certbot's account key,
+is never shared, and `CERT_EXPORT_DIR` may not be inside it.
+
+```text
+/ssl-export/<site>/current -> gen-000042        (symlink, switched atomically)
+/ssl-export/<site>/gen-000042/privkey.pem
+/ssl-export/<site>/gen-000042/cert.pem          the certificate alone
+/ssl-export/<site>/gen-000042/chain.pem         the issuer chain
+/ssl-export/<site>/gen-000042/fullchain.pem     cert.pem followed by chain.pem
+/ssl-export/<site>/gen-000042/meta.json
+/ssl-export/<site>/gen-000041/...               kept until it expires
+```
+
+- **What is exported** is the certificate nginx serves for the site, once a
+  CA has issued it: at startup and after every renewal. Self-signed
+  placeholders are never exported, and nothing is written when the
+  certificate has not changed since the last export, so restarts add no
+  generations. With `LETSENCRYPT_DISABLE=1`, a CA certificate already in
+  `/ssl/<site>/` is still exported.
+- **Generations are atomic.** Each is written in full under a temporary name,
+  `meta.json` last, synced to disk, and renamed into place; then `current` is
+  switched by renaming a new symlink over it. A consumer that resolves
+  `current` once and reads all files from the generation it points to always
+  gets a key and certificate that belong together:
+
+  ```bash
+  gen="$(readlink /ssl-export/mail.example.com/current)"
+  # then read /ssl-export/mail.example.com/$gen/privkey.pem, fullchain.pem, ...
+  ```
+
+  Opening `current/privkey.pem` and then `current/fullchain.pem` may, rarely,
+  straddle a switch.
+- **Earlier generations are kept** until their certificates expire, and the
+  last two always, so a consumer can keep serving the previous certificate
+  until its DNS records cover the new one.
+- **Permissions:** directories `0750` and files `0640`, owned by root with
+  group `CERT_EXPORT_GID` (default `0`). A consumer running as a non-root
+  user in that group can read them. When `CERT_EXPORT_DIR` does not exist it
+  is created with the same owner and mode; an existing directory is left as
+  it is, and the group needs to be able to enter it.
+- Generation numbers count up per site. They start again from 1 if the export
+  directory is lost, which is otherwise harmless: it is rebuilt at the next
+  start.
+
+`meta.json` describes its generation:
+
+```json
+{
+  "host": "mail.example.com",
+  "generation": 42,
+  "names": ["mail.example.com", "mta-sts.mail.example.com"],
+  "serial": "04:a1:9c:...",
+  "not_before": "2026-12-10T08:00:00Z",
+  "not_after": "2027-03-10T08:00:00Z",
+  "key_type": "ecdsa-p256",
+  "key_reused": true,
+  "spki_sha256": "<hex>",
+  "issuer": "C=US, O=Let's Encrypt, CN=E7",
+  "issuer_spki_sha256": "<hex>",
+  "issued_at": "2026-12-10T08:00:05Z"
+}
+```
+
+`spki_sha256` and `issuer_spki_sha256` are the SHA-256 hashes of the DER
+SubjectPublicKeyInfo of the certificate and of its issuer (the first
+certificate in `chain.pem`): exactly the data of TLSA `3 1 1` and `2 1 1`
+records. `key_reused` says whether the key is the previous generation's, and
+`issued_at` is when the proxy exported the generation.
+
+A mail server next to the proxy:
+
+```yaml
+services:
+  proxy:
+    image: timorinne/nginx-auto-tls-proxy:latest
+    volumes:
+      - ssl_certs:/ssl
+      - ssl_export:/ssl-export
+    environment:
+      STATIC_SITES: "mail.example.com"
+      LETSENCRYPT_EMAIL: "admin@example.com"
+      REUSE_CERT_KEYS: "mail.example.com"
+      CERT_EXPORT_DIR: "/ssl-export"
+      CERT_EXPORT_SITES: "mail.example.com"
+      CERT_EXPORT_GID: "1001"
+
+  mailer:
+    image: example/mailer
+    group_add: ["1001"]
+    volumes:
+      - ssl_export:/ssl-export:ro
+
+volumes:
+  ssl_certs:
+  ssl_export:
+```
+
+### Other ACME servers (`LETSENCRYPT_SERVER`)
+
+`LETSENCRYPT_SERVER` points certbot at another ACME CA's directory URL
+instead of Let's Encrypt; it cannot be combined with `LETSENCRYPT_STAGING=1`.
+For a CA with a private root, mount the root certificate and set
+`REQUESTS_CA_BUNDLE` to its path, as the project's own tests do with Pebble,
+Let's Encrypt's test CA. certbot keeps one account per server under
+`/ssl/letsencrypt`. The startup site plan shows certificates from a CA other
+than Let's Encrypt as `cert=ca`.
+
 ## PHP-Enabled Sites
 
 The `:-php` image variant adds `php-fpm` so a subset of static sites can execute `.php` files.
@@ -1142,7 +1314,8 @@ Encrypt rate limits at exactly the moment your site is down.
 
 `/sites` matters if it is the source of truth for your content rather than a
 mount of something you already deploy elsewhere. Generated nginx configuration
-needs no backup — it is rebuilt from environment variables on every start.
+needs no backup — it is rebuilt from environment variables on every start —
+and neither does a `CERT_EXPORT_DIR`, which is rebuilt from `/ssl`.
 
 ### Health and supervision
 
@@ -1180,7 +1353,8 @@ With `LETSENCRYPT_EMAIL` set, a background loop runs `certbot renew` every
 `LETSENCRYPT_RENEW_INTERVAL_SECONDS` (default 12 hours). Certificates are
 renewed once they are within `LE_RENEW_BEFORE_DAYS` (default 30) of expiry. On
 success a deploy hook copies the result to `/ssl/<domain>/` and reloads nginx —
-no restart, no dropped connections.
+no restart, no dropped connections — and, with `CERT_EXPORT_SITES`, exports
+it as a new generation.
 
 Nothing needs scheduling on the host.
 
@@ -1274,6 +1448,15 @@ docker compose pull && docker compose up -d
 
 Note that a `ports:` change needs `docker compose up -d` to recreate the
 container — `docker compose restart` will not pick it up.
+
+**1.2.3 → 1.3.0** adds key reuse across renewals (`REUSE_CERT_KEYS`), a
+choice of key type (`CERT_KEY_TYPE`), certificate export for other containers
+(`CERT_EXPORT_DIR`, `CERT_EXPORT_SITES`, `CERT_EXPORT_GID`) and other ACME
+servers (`LETSENCRYPT_SERVER`); see
+[Certificate Keys And Export](#certificate-keys-and-export). Nothing changes
+unless you set them: the generated configuration is identical to 1.2.3's. The
+startup site plan now says `cert=ca` instead of `cert=self-signed` for a
+certificate from a CA other than Let's Encrypt. Pull and recreate as above.
 
 **1.2.2 → 1.2.3** is a security update for both tags with no code changes:
 the images are rebuilt with Alpine's latest OpenSSL (3.5.10, five fixes that
@@ -1416,20 +1599,36 @@ docker run --rm \
 
 ## Test
 
-Two smoke scripts. The plain-image smoke verifies static hosting, custom roots, proxying, TLS fallback, redirects, ACME challenge serving, healthcheck, WebSocket proxy config, and the "plain image rejects `STATIC_PHP_SITES`" failure mode. The `-php` smoke reruns the static/proxy assertions on the `-php` image and adds PHP execution, version, FastCGI `/ping`, the "no PHP execution on plain `STATIC_SITES`" negative, and the hardening defaults.
+Three smoke scripts and a configuration comparison. The plain-image smoke verifies static hosting, custom roots, proxying, TLS fallback, redirects, ACME challenge serving, healthcheck, WebSocket proxy config, and the "plain image rejects `STATIC_PHP_SITES`" failure mode. The `-php` smoke reruns the static/proxy assertions on the `-php` image and adds PHP execution, version, FastCGI `/ping`, the "no PHP execution on plain `STATIC_SITES`" negative, and the hardening defaults.
 
 ```bash
 tests/smoke.sh
 tests/smoke-php.sh
+tests/smoke-acme.sh
+tests/compare-config.sh
 ```
 
-`scripts/publish.sh` runs both before publishing.
+`tests/smoke-acme.sh` issues and renews real certificates from
+[Pebble](https://github.com/letsencrypt/pebble), Let's Encrypt's test CA, with
+HTTP-01 validation over the compose network. It covers key reuse and rotation,
+key types, and the export: generations, permissions, `meta.json`, pruning, a
+reader that must never see a mismatched key and certificate while renewals
+run, and that restarts and self-signed certificates export nothing.
+
+`tests/compare-config.sh [version]` runs a set of configurations that use none
+of the settings added since a baseline release (default 1.2.3) through
+`DRY_RUN` in this build and in the released images, and fails unless the
+generated nginx and PHP configuration is byte for byte the same: the check
+that new features change nothing unless configured.
+
+`scripts/publish.sh` runs the three smoke tests before publishing; CI runs all
+four.
 
 The HTTP/3 assertions run from a small Debian-based curl sidecar built from `tests/h3client/` and reach the proxy over the compose network, so no UDP port needs publishing. Alpine's curl package, and therefore the one inside the image under test, is built without HTTP/3 as of curl 8.21, and host curl builds rarely have it either.
 
 ## Publish To Docker Hub
 
-Releases are cut by hand with `scripts/publish.sh`. The script runs both smoke tests, then builds two multi-arch images (`linux/amd64`, `linux/arm64`) — one with `WITH_PHP=1`, one without — and publishes four tags from one git revision:
+Releases are cut by hand with `scripts/publish.sh`. The script runs the smoke tests, then builds two multi-arch images (`linux/amd64`, `linux/arm64`) — one with `WITH_PHP=1`, one without — and publishes four tags from one git revision:
 
 | Tag | When |
 |---|---|
@@ -1446,7 +1645,7 @@ scripts/publish.sh 0.1.0
 The script is **ordered, not truly atomic**, by design. `docker buildx build --push` couples build and push for multi-arch manifests, so the two variants ship sequentially:
 
 1. Pre-flight: registry check that neither `:<version>` nor `:<version>-php` already exists upstream.
-2. Pull the current `nginx:alpine`, then smoke tests (plain + `-php`).
+2. Pull the current `nginx:alpine`, then smoke tests (plain, `-php` and ACME).
 3. Build & push `:<version>-php` (riskier — extra packages, more failure surface).
 4. Build & push `:<version>` (plain).
 5. Promote moving tags `:latest` and `:latest-php` via `buildx imagetools create` (manifest-only, no rebuild).
@@ -1471,7 +1670,7 @@ When nginx or PHP publishes a security release, raise `NGINX_MIN_VERSION` or `PH
 
 The script accepts a `v<version>` git tag created beforehand, as long as it marks HEAD, and pushes it at the end. A tag on any other commit is refused unless `--force` is given.
 
-The CI workflow at `.github/workflows/ci.yml` only runs the smoke tests on pushes and pull requests; it does not publish to Docker Hub.
+The CI workflow at `.github/workflows/ci.yml` only runs the smoke tests and the configuration comparison on pushes and pull requests; it does not publish to Docker Hub.
 
 ## Repository Layout
 
@@ -1484,6 +1683,8 @@ nginx-auto-tls-proxy/php/  baked php.ini and FPM master config (only used when W
 scripts/publish.sh         manual Docker Hub release helper
 tests/smoke.sh             end-to-end Docker smoke test (plain image)
 tests/smoke-php.sh         end-to-end Docker smoke test (-php image)
+tests/smoke-acme.sh        issuance, key reuse and export against Pebble
+tests/compare-config.sh    generated configuration against a baseline release
 tests/h3client/            Debian curl sidecar with HTTP/3 for the smoke tests' QUIC probes
 CHANGELOG.md               release notes
 ROADMAP.md                 (local-only) design and maintenance notes

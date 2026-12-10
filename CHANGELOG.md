@@ -2,6 +2,28 @@
 
 All notable changes to `nginx-auto-tls-proxy` are recorded here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.3.0] - 2026-12-10
+
+Certificate key reuse, key type choice and certificate export, the first part
+of a feature request from fiinu-mailer, which uses the proxy as the single ACME
+client of a mail server. Pull and recreate the container; nothing changes
+unless the new variables are set.
+
+### Added
+
+- `REUSE_CERT_KEYS` keeps certificates' private keys across renewals: `1` or `*` for every site, or a list of hosts (aliases mean their site). Unset or `0` keeps certbot's new key at every renewal. A DANE `3 1 1` record pins the key, so with reuse a routine renewal needs no DNS change. An existing certificate picks the setting up at its next due renewal without being renewed early: the choice is written into certbot's renewal configuration at every start, because certbot itself records it only when it renews and `certbot reconfigure` cannot change it. Taking a site off the list turns reuse off again.
+- `CERT_KEY_TYPE` chooses the key type: `ecdsa-p256`, `ecdsa-p384`, `rsa-2048`, `rsa-3072` or `rsa-4096`, as a default and as `host:type` entries. A certificate whose key has another type is issued again at the next start with a new key of the configured type. certbot notices a change between RSA and ECDSA by itself but not one of the curve or RSA size, so the proxy forces that renewal; with reuse on it passes `--new-key`, which certbot otherwise refuses.
+- `CERT_EXPORT_DIR`, `CERT_EXPORT_SITES` and `CERT_EXPORT_GID` export the listed sites' CA-issued certificates to a directory for other containers: `<site>/gen-NNNNNN/` with `privkey.pem`, `cert.pem`, `chain.pem`, `fullchain.pem` and `meta.json`, and a `current` symlink. A generation is written in full under a temporary name, `meta.json` last, synced and renamed; `current` is then switched by renaming a new symlink over it, so a reader that resolves `current` once never gets a key and certificate from different generations. Generations are kept until they expire, and the last two always. Directories are `0750` and files `0640`, root with group `CERT_EXPORT_GID`. `meta.json` carries the names, serial, validity, key type, whether the key was reused, and the SHA-256 of the certificate's and the issuer's SubjectPublicKeyInfo, the data of TLSA `3 1 1` and `2 1 1` records. Self-signed placeholders are never exported, and an unchanged certificate (a restart) adds no generation.
+- `LETSENCRYPT_SERVER` points certbot at another ACME directory, for another CA or for testing; with a private root, set `REQUESTS_CA_BUNDLE` too.
+- `natp-certbot renew <site> [--force] [--new-key]` in the container renews one certificate by hand with its configured settings; `--force --new-key` rotates a kept key.
+- `tests/smoke-acme.sh` issues and renews real certificates from Pebble, Let's Encrypt's test CA, with HTTP-01 validation over the compose network: key reuse across two renewals, rotation with reuse continuing, key types and a type change, the export's layout, permissions and `meta.json`, pruning of expired generations, a reader that never sees a mismatched pair during renewals, and no new generation on restart or for a self-signed certificate.
+- `tests/compare-config.sh` checks that configurations without the new settings generate exactly the nginx and PHP configuration of 1.2.3 (six configurations, both image variants). CI runs both new tests, and `scripts/publish.sh` the ACME smoke test.
+
+### Changed
+
+- The deploy hook exports the certificate after reloading nginx when the site is exported; certbot runs through the new `natp-certbot` wrapper with the same options as before when none of the new settings is set.
+- The startup site plan shows `key-type=`, `reuse-key=on` and `export=on` for the sites they apply to, and `cert=ca` for a certificate from a CA other than Let's Encrypt, which it used to call `cert=self-signed`.
+
 ## [1.2.3] - 2026-12-05
 
 Security release for both tags, rebuilt with Alpine's latest package fixes.

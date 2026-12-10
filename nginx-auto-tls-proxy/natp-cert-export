@@ -1,0 +1,166 @@
+#!/bin/bash
+# natp-cert-export <name>: export the certificate nginx serves for <name> to
+# CERT_EXPORT_DIR as a new generation, when its settings ask for export.
+#
+#   <dir>/<name>/current -> gen-000042        (symlink, switched atomically)
+#   <dir>/<name>/gen-000042/{privkey,cert,chain,fullchain}.pem, meta.json
+#
+# A generation is written in full under a temporary name, meta.json last, and
+# synced; only then is it renamed into place and `current` switched by
+# renaming a temporary symlink over it. A reader following `current` therefore
+# never sees a key and certificate from different generations. Nothing is
+# written when the certificate is unchanged (a restart, a repeated deploy), and
+# certificates without a CA (the self-signed placeholders) are never exported.
+# Earlier generations are kept until they expire, and always the last two.
+set -euo pipefail
+umask 027
+
+# shellcheck source=lib/certlib.sh
+source /usr/local/lib/nginx-auto-tls-proxy/certlib.sh
+
+log() { printf '[nginx-auto-tls-proxy] %s\n' "$*"; }
+warn() { printf '[nginx-auto-tls-proxy] WARNING: %s\n' "$*" >&2; }
+die() { printf '[nginx-auto-tls-proxy] ERROR: %s\n' "$*" >&2; exit 1; }
+
+[[ $# -eq 1 ]] || die "usage: natp-cert-export <name>"
+name="$1"
+[[ "$name" =~ ^[a-z0-9.-]+$ && "$name" != .* ]] || die "invalid certificate name: $name"
+
+settings="$CERT_SETTINGS_DIR/$name"
+[[ "$(read_setting "$settings" export 2>/dev/null || true)" == "1" ]] || exit 0
+export_dir="$(read_setting "$CERT_EXPORT_CONF" dir 2>/dev/null || true)"
+export_gid="$(read_setting "$CERT_EXPORT_CONF" gid 2>/dev/null || true)"
+[[ -n "$export_dir" ]] || exit 0
+[[ "$export_gid" =~ ^[0-9]+$ ]] || export_gid=0
+
+src_key="/ssl/$name/ssl.key"
+src_full="/ssl/$name/ssl.crt"
+src_chain="/ssl/$name/chain.crt"
+for f in "$src_key" "$src_full" "$src_chain"; do
+    [[ -s "$f" ]] || { log "Export of $name skipped: $f is missing"; exit 0; }
+done
+
+# Self-signed: the certificate is its own issuer. Never exported.
+subject_hash="$(openssl x509 -in "$src_full" -noout -subject_hash 2>/dev/null)" \
+    || die "export of $name: cannot read $src_full"
+issuer_hash="$(openssl x509 -in "$src_full" -noout -issuer_hash 2>/dev/null)"
+if [[ "$subject_hash" == "$issuer_hash" ]]; then
+    exit 0
+fi
+
+# The key must belong to the certificate.
+key_spki="$(openssl pkey -in "$src_key" -pubout -outform DER 2>/dev/null | sha256sum | cut -d' ' -f1)"
+spki="$(spki_sha256_of_cert "$src_full")"
+[[ "$key_spki" == "$spki" ]] || die "export of $name: the key in $src_key does not match the certificate"
+
+# One export at a time (startup, deploy hook, management API).
+mkdir -p /run/lock
+exec 9>"/run/lock/natp-cert-export.lock"
+flock 9
+
+host_dir="$export_dir/$name"
+if [[ ! -d "$export_dir" ]]; then
+    mkdir -p "$export_dir"
+    chown "0:$export_gid" "$export_dir"
+    chmod 0750 "$export_dir"
+fi
+mkdir -p "$host_dir"
+chown "0:$export_gid" "$host_dir"
+chmod 0750 "$host_dir"
+
+# Leftovers of an interrupted export.
+rm -rf "$host_dir"/.gen-*.tmp "$host_dir/.current.tmp"
+
+current="$(readlink "$host_dir/current" 2>/dev/null || true)"
+prev_dir=""
+if [[ "$current" =~ ^gen-[0-9]{6}$ && -d "$host_dir/$current" ]]; then
+    prev_dir="$host_dir/$current"
+    if cmp -s "$src_full" "$prev_dir/fullchain.pem" && cmp -s "$src_key" "$prev_dir/privkey.pem"; then
+        exit 0
+    fi
+fi
+
+last=0
+for d in "$host_dir"/gen-[0-9][0-9][0-9][0-9][0-9][0-9]; do
+    [[ -d "$d" ]] || continue
+    n=$((10#${d##*/gen-}))
+    (( n > last )) && last=$n
+done
+gen=$((last + 1))
+gen_name="$(printf 'gen-%06d' "$gen")"
+tmp="$host_dir/.$gen_name.tmp"
+
+mkdir "$tmp"
+chmod 0750 "$tmp"
+cp "$src_key" "$tmp/privkey.pem"
+openssl x509 -in "$src_full" -out "$tmp/cert.pem"
+cp "$src_chain" "$tmp/chain.pem"
+cp "$src_full" "$tmp/fullchain.pem"
+
+iso_date() {
+    local v
+    v="$(openssl x509 -in "$tmp/cert.pem" -noout -dateopt iso_8601 "-$1" | cut -d= -f2-)"
+    printf '%s' "${v/ /T}"
+}
+
+names_json=""
+while IFS= read -r n; do
+    [[ -n "$n" ]] || continue
+    names_json+="${names_json:+, }$(json_str "$n")"
+done < <(openssl x509 -in "$tmp/cert.pem" -noout -ext subjectAltName 2>/dev/null \
+    | tail -n +2 | tr ',' '\n' | sed -n 's/^ *DNS://p')
+
+serial="$(openssl x509 -in "$tmp/cert.pem" -noout -serial | cut -d= -f2 | tr 'A-F' 'a-f')"
+(( ${#serial} % 2 )) && serial="0$serial"
+serial="$(sed 's/../&:/g; s/:$//' <<< "$serial")"
+
+issuer="$(openssl x509 -in "$tmp/cert.pem" -noout -issuer | cut -d= -f2-)"
+issuer_spki="$(spki_sha256_of_cert "$tmp/chain.pem")"
+key_reused=false
+if [[ -n "$prev_dir" && -f "$prev_dir/cert.pem" && "$(spki_sha256_of_cert "$prev_dir/cert.pem")" == "$spki" ]]; then
+    key_reused=true
+fi
+
+cat > "$tmp/meta.json" <<EOF
+{
+  "host": $(json_str "$name"),
+  "generation": $gen,
+  "names": [$names_json],
+  "serial": $(json_str "$serial"),
+  "not_before": $(json_str "$(iso_date startdate)"),
+  "not_after": $(json_str "$(iso_date enddate)"),
+  "key_type": $(json_str "$(key_type_of "$tmp/privkey.pem")"),
+  "key_reused": $key_reused,
+  "spki_sha256": $(json_str "$spki"),
+  "issuer": $(json_str "$issuer"),
+  "issuer_spki_sha256": $(json_str "$issuer_spki"),
+  "issued_at": $(json_str "$(date -u +%Y-%m-%dT%H:%M:%SZ)")
+}
+EOF
+
+chown -R "0:$export_gid" "$tmp"
+chmod 0640 "$tmp"/*
+sync "$tmp"/* "$tmp"
+mv "$tmp" "$host_dir/$gen_name"
+ln -s "$gen_name" "$host_dir/.current.tmp"
+chown -h "0:$export_gid" "$host_dir/.current.tmp"
+mv -T "$host_dir/.current.tmp" "$host_dir/current"
+sync "$host_dir"
+log "Exported certificate for $name as $gen_name (key reused: $key_reused)"
+
+# Pruning: keep the current and the previous generation, and any other one
+# whose certificate has not expired yet.
+gens=()
+for d in "$host_dir"/gen-[0-9][0-9][0-9][0-9][0-9][0-9]; do
+    [[ -d "$d" ]] && gens=("${d##*/}" "${gens[@]}")
+done
+# Newest first (the glob sorts ascending; the numbers are zero-padded).
+for (( i = 2; i < ${#gens[@]}; i++ )); do
+    g="${gens[$i]}"
+    [[ "$g" == "$gen_name" ]] && continue
+    if [[ -f "$host_dir/$g/cert.pem" ]] && openssl x509 -in "$host_dir/$g/cert.pem" -noout -checkend 0 >/dev/null 2>&1; then
+        continue
+    fi
+    rm -rf "${host_dir:?}/$g"
+    log "Pruned expired export generation $name/$g"
+done
