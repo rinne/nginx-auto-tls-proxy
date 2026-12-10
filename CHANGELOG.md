@@ -6,8 +6,9 @@ All notable changes to `nginx-auto-tls-proxy` are recorded here. The format foll
 
 Managed sites in the management API, the third and last part of fiinu-mailer's
 request: a co-located service creates and removes sites of its own, such as
-the MTA-STS host of a mail domain, without restarting the proxy. Pull and
-recreate the container; nothing changes unless `PROXY_API_ENABLE=1`.
+the MTA-STS host of a mail domain, without restarting the proxy. Also a
+security update: nginx 1.31.11. Pull and recreate the container; apart from
+nginx, nothing changes unless `PROXY_API_ENABLE=1`.
 
 ### Added
 
@@ -23,6 +24,16 @@ recreate the container; nothing changes unless `PROXY_API_ENABLE=1`.
 ### Changed
 
 - With the API on, the default server on port 443 is always generated, because managed sites use that port, and a `TLS_TERMINATOR_PROXY` site on port 443 is refused at startup. With the API off the generated configuration is unchanged, still identical to 1.2.3's.
+
+### Security
+
+- Both images ship **nginx 1.31.11** (released 2026-12-09; 1.2.3 carried 1.31.10), and `NGINX_MIN_VERSION` is raised to it:
+  - CVE-2026-141128: a worker process could crash on a TLS 1.3 connection that switched to keepalive with a write still pending. Every HTTPS site was exposed.
+  - CVE-2026-141135: use-after-free with HTTP/3 and OCSP stapling, reachable on sites with HTTP/3 when `OCSP_STAPLING=1`.
+  - CVE-2026-137663: use-after-free when a subrequest is created while the request body is being discarded. The generated configuration makes no subrequests (no `auth_request`, SSI, slice or mirror), so only custom snippets that do were exposed.
+  - CVE-2026-141132: buffer overflow when proxying a crafted request to FastCGI, SCGI or uwsgi with `underscores_in_headers on`. The image does not turn the directive on, so the `-php` tag's FastCGI was exposed only with a custom snippet that does.
+  - CVE-2026-141133: worker memory disclosed through `$document_root` when `root` or `alias` contains variables. The generated `root` and `alias` paths contain none.
+  - CVE-2026-141138: buffer overflow in the mp4 module, which the image does not use.
 
 ## [1.4.0] - 2026-12-10
 

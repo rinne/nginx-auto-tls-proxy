@@ -1707,8 +1707,11 @@ API (`PUT` and `DELETE /v1/sites/{host}`, `PROXY_API_UPSTREAMS`,
 `PROXY_API_DELETE_GRACE_DAYS`). With the API off nothing changes, and the
 generated configuration is still identical to 1.2.3's. With it on, the
 default server on port 443 is always there, as managed sites use that port,
-and a `TLS_TERMINATOR_PROXY` site on port 443 is refused.
-Pull and recreate as above.
+and a `TLS_TERMINATOR_PROXY` site on port 443 is refused. It is also a
+security update for both tags: nginx moves from 1.31.10 to 1.31.11, fixing a
+worker crash on TLS 1.3 keepalive connections (CVE-2026-141128) that every
+HTTPS site was exposed to, and five other flaws (see the changelog). Pull and
+recreate as above.
 
 **1.3.0 → 1.4.0** adds the optional [management API](#management-api)
 (`PROXY_API_*`). Nothing changes unless `PROXY_API_ENABLE=1`: no process, no
@@ -1839,7 +1842,7 @@ docker build --pull --build-arg WITH_PHP=1 -t nginx-auto-tls-proxy:local-php ngi
 
 `--pull` makes Docker resolve `nginx:alpine` from the registry instead of a locally cached copy, which can be months old. A stale base does not produce a stale image silently. The build fails on one of two version floors, which is the intended outcome:
 
-- `NGINX_MIN_VERSION` (currently `1.31.10`) is checked against the base image's `nginx` binary in the first build step, for both variants.
+- `NGINX_MIN_VERSION` (currently `1.31.11`) is checked against the base image's `nginx` binary in the first build step, for both variants.
 - `PHP_MIN_VERSION` (currently `8.5.13`) applies to the `-php` variant, as described under [Bundled PHP version](#bundled-php-version).
 
 Both floors are raised with every security release of their component and never lowered.

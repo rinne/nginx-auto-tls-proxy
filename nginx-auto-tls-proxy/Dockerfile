@@ -13,7 +13,7 @@ ARG IMAGE_VERSION=""
 # nginx. Raise it on every nginx security release (each raise is a patch release
 # of this image); never lower it. When overriding NGINX_IMAGE with another
 # branch, such as nginx:stable-alpine, pass a NGINX_MIN_VERSION from that branch.
-ARG NGINX_MIN_VERSION=1.31.10
+ARG NGINX_MIN_VERSION=1.31.11
 ARG WITH_PHP=0
 ARG PHP_TRACK=85
 # Lowest PHP version the -php image may ship. apk refuses to install anything
