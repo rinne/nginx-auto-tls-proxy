@@ -23,6 +23,7 @@ import collections
 import datetime
 import hashlib
 import hmac
+import importlib.metadata
 import http.server
 import json
 import os
@@ -37,6 +38,7 @@ import time
 import urllib.parse
 
 NATP_CERTBOT = "/usr/local/bin/natp-certbot"
+NATP_CERT_EXPORT = "/usr/local/bin/natp-cert-export"
 CERTBOT_CONFIG_DIR = "/ssl/letsencrypt/config"
 SSL_DIR = "/ssl"
 NGINX_PID_FILE = "/var/run/nginx.pid"
@@ -177,6 +179,20 @@ def cert_info(path):
             _cert_cache.clear()
         _cert_cache[ident] = info
     return info
+
+
+# certbot follows the CA's ACME Renewal Information (RFC 9773) from 4.1.0 on.
+CERTBOT_ARI_SINCE = (4, 1, 0)
+
+
+def certbot_version():
+    """The installed certbot's version as a tuple, or None."""
+    try:
+        text = importlib.metadata.version("certbot")
+    except (importlib.metadata.PackageNotFoundError, ValueError):
+        return None
+    m = re.match(r"^(\d+)\.(\d+)\.(\d+)", text)
+    return tuple(int(x) for x in m.groups()) if m else None
 
 
 def file_digest(path):
@@ -834,7 +850,8 @@ class CertState:
     """What the scheduler knows about one certificate (lineage)."""
 
     PERSISTED = ("last_attempt_at", "last_success_at", "last_error", "last_error_type",
-                 "retry_at", "fail_count", "rate_limited", "last_forced_at", "expiring_notified_at")
+                 "retry_at", "fail_count", "rate_limited", "last_forced_at", "expiring_notified_at",
+                 "export_error", "export_failed_notified_at")
 
     def __init__(self, host):
         self.host = host
@@ -849,6 +866,8 @@ class CertState:
         self.rate_limited = False
         self.last_forced_at = None
         self.expiring_notified_at = None
+        self.export_error = None
+        self.export_failed_notified_at = None
 
     def dump(self):
         return {k: getattr(self, k) for k in self.PERSISTED}
@@ -879,6 +898,7 @@ class Api:
             for a in s.get("aliases", []):
                 self.server_names[a] = s["host"]
         self.certs = {h: CertState(h) for h in self.env_sites}
+        self.certbot_version = certbot_version()
         self.upstreams = config_upstreams(config)
         self.robots_dir = config["robots_dir"]
         self.apply_lock = threading.Lock()
@@ -1000,6 +1020,40 @@ class Api:
             return self.managed[host]["site"]["tls"]["export"]
         return host in self.config.get("export_sites", [])
 
+    def export_in_sync(self, host):
+        """Whether the export's current generation holds the certificate
+        nginx serves: None when there is nothing to export (the site is not
+        exported, or its certificate is missing or self-signed)."""
+        if not self.cert_exported(host) or not self.config.get("export_dir"):
+            return None
+        crt, _ = self.cert_paths(host)
+        info = cert_info(crt)
+        if not info or info["self_signed"]:
+            return None
+        exported = os.path.join(self.config["export_dir"], host, "current", "fullchain.pem")
+        return file_digest(crt) == file_digest(exported)
+
+    def run_export(self, host):
+        """Export the served certificate (a no-op when the export already
+        holds it). Returns None when the export is in step afterwards, else
+        the reason. certbot runs, whose deploy hook also exports, take turns
+        with it."""
+        with self.certbot_lock:
+            try:
+                proc = subprocess.run([NATP_CERT_EXPORT, host], capture_output=True, timeout=120, check=False)
+                text = (proc.stderr + proc.stdout).decode("utf-8", "replace").strip()
+            except subprocess.SubprocessError as e:
+                text = str(e)
+        for line in text.splitlines():
+            if line.strip():
+                log("  %s: %s" % (host, line))
+        if self.export_in_sync(host) is not False:
+            return None
+        errors = [l for l in text.splitlines() if "ERROR" in l or "WARNING" in l]
+        reason = (errors[-1] if errors else text.splitlines()[-1] if text else "")
+        reason = re.sub(r"^\[[^]]*\] (ERROR|WARNING): ", "", reason)
+        return reason or "the export does not hold the served certificate"
+
     def certificate_status(self, host):
         c = self.certs[host]
         crt, chain = self.cert_paths(host)
@@ -1032,13 +1086,22 @@ class Api:
                 "retry_at": iso(c.retry_at),
                 "next_check_at": iso(c.next_check_at) if self.config["acme_enabled"] else None,
                 "job": {"kind": job[0], "status": job[1]} if job else None,
+                "export_in_sync": None,
+                "export_error": c.export_error,
                 "renewal": {
-                    "ari": self.config["acme_enabled"],
+                    "ari": bool(self.config["acme_enabled"] and self.certbot_version
+                                and self.certbot_version >= CERTBOT_ARI_SINCE),
+                    "certbot_version": ".".join(map(str, self.certbot_version)) if self.certbot_version else None,
                     "renew_before_days": self.config["renew_before_days"],
                     "check_interval_seconds": self.config["renew_interval"],
                 },
             }
-        meta = self.export_meta(host) if self.cert_exported(host) else None
+        in_sync = self.export_in_sync(host)
+        out["export_in_sync"] = in_sync
+        if in_sync is not False:
+            out["export_error"] = None
+        # The export's description only while it holds the served certificate.
+        meta = self.export_meta(host) if in_sync else None
         if meta:
             cert = dict(meta)
         elif info:
@@ -1187,8 +1250,10 @@ class Api:
         queued = False
         if self.config["acme_enabled"] and self.needs_certificate(host, site):
             queued = self.enqueue(host, "issue") or bool(self.certs[host].job)
-        elif site["tls"]["export"]:
-            subprocess.run(["/usr/local/bin/natp-cert-export", host], capture_output=True, timeout=120, check=False)
+        elif site["tls"]["export"] and self.export_in_sync(host) is False:
+            error = self.run_export(host)
+            with self.lock:
+                self.certs[host].export_error = error
         return (202 if queued else (200 if existing else 201)), self.managed_view(host)
 
     def delete_site(self, client, host, purge):
@@ -1333,7 +1398,8 @@ class Api:
         elif kind == "issue":
             cmd = [NATP_CERTBOT, "issue", host]
         elif kind == "force":
-            cmd = [NATP_CERTBOT, "renew", host, "--force"]
+            # Before the first certificate, a renewal is its issue.
+            cmd = [NATP_CERTBOT, "renew", host, "--force"] if had_lineage else [NATP_CERTBOT, "issue", host]
         elif kind == "rotate":
             cmd = [NATP_CERTBOT, "renew", host, "--force", "--new-key"]
         else:
@@ -1380,8 +1446,16 @@ class Api:
                     retry_at = now() + min(RETRY_FIRST * (2 ** (c.fail_count - 1)), RETRY_MAX)
                 c.retry_at = retry_at
                 c.next_check_at = retry_at
+        export_error = None
+        if rc == 0 and self.export_in_sync(host) is False:
+            # The deploy hook's export failed, or an earlier one did: the
+            # export consumers still have an older certificate. Try again.
+            export_error = self.run_export(host)
+        with self.lock:
+            previous_error = c.export_error
+            c.export_error = export_error if rc == 0 else c.export_error
         if rc == 0 and changed:
-            meta = self.export_meta(host) if self.cert_exported(host) else None
+            meta = self.export_meta(host) if self.export_in_sync(host) else None
             self.events.append("certificate.issued", {
                 "host": host,
                 "generation": meta.get("generation") if meta else None,
@@ -1389,7 +1463,13 @@ class Api:
                 "issuer_changed": not (before and not before["self_signed"] and before["issuer"] == after["issuer"]),
                 "not_after": after["not_after"],
             })
-        elif rc != 0:
+        if export_error and (changed or previous_error is None
+                             or now() - (c.export_failed_notified_at or 0) > 86400):
+            c.export_failed_notified_at = now()
+            meta = self.export_meta(host)
+            self.events.append("certificate.export_failed", {
+                "host": host, "error": export_error, "generation": meta.get("generation") if meta else None})
+        if rc != 0:
             self.events.append("certificate.failed", {
                 "host": host, "error": c.last_error, "rate_limited": c.rate_limited, "retry_at": iso(c.retry_at)})
             info = after or before

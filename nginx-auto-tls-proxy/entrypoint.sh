@@ -2085,6 +2085,11 @@ if [[ -n "${LETSENCRYPT_EMAIL:-}" && "${LETSENCRYPT_DISABLE:-0}" != "1" ]]; then
                     "--logs-dir" "$CERTBOT_LOGS_DIR" \
                     "--deploy-hook" "/usr/local/bin/certbot-deploy.sh" \
                     --quiet 2>&1 || warn "certbot renew had issues"
+                # Retries an export that failed in the deploy hook; a no-op
+                # for certificates the export already holds.
+                for _site in "${!CERT_EXPORT_MAP[@]}"; do
+                    natp-cert-export "$_site" || warn "Export of the certificate for $_site failed"
+                done
             done
         ) &
         log "LE renewal loop started (every ${LETSENCRYPT_RENEW_INTERVAL_SECONDS}s)"

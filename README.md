@@ -981,6 +981,16 @@ is never shared, and `CERT_EXPORT_DIR` may not be inside it.
 - Generation numbers count up per site. They start again from 1 if the export
   directory is lost, which is otherwise harmless: it is rebuilt at the next
   start.
+- **Checked before it is written.** The export takes one copy of the served
+  key, certificate and chain, checks that the key belongs to the certificate
+  and that the chain starts with its issuer, and writes the generation from
+  that copy. A failed check or write leaves `current` as it was.
+- **A failed export is retried.** nginx serves a renewed certificate even when
+  its export fails (the deploy hook logs a warning). The export is tried again
+  after every renewal check (`LETSENCRYPT_RENEW_INTERVAL_SECONDS`) and at
+  every start; with the [management API](#management-api) on, the
+  certificate's status shows `"export_in_sync": false` and a
+  `certificate.export_failed` event tells clients.
 
 `meta.json` describes its generation:
 
@@ -1134,7 +1144,7 @@ curl -sS --unix-socket /run/proxy-api/api.sock \
 | `DELETE /v1/sites/{host}` | Removes a managed site; its certificate is kept for `PROXY_API_DELETE_GRACE_DAYS`. `?purge=true` forgets the certificate at once, also of a site removed earlier. |
 | `GET /v1/certificates` | The status of every certificate. |
 | `GET /v1/certificates/{host}` | One certificate's status (below). An alias names its site's certificate. |
-| `POST /v1/certificates/{host}/renew` | Renews now: `202`, the result arrives as an event. `403` without a grant, `429` with `Retry-After` within `PROXY_API_FORCE_INTERVAL` of the last forced operation, `409` without Let's Encrypt. |
+| `POST /v1/certificates/{host}/renew` | Renews now, or obtains the first certificate when there is none yet: `202`, the result arrives as an event. `403` without a grant, `429` with `Retry-After` within `PROXY_API_FORCE_INTERVAL` of the last forced operation, `409` without Let's Encrypt. |
 | `POST /v1/certificates/{host}/rotate-key` | One renewal with a new key; with key reuse on, the new key is kept afterwards. Answers as `renew`, and `409` before the first certificate from the CA. |
 | `GET /v1/events?after={id}&wait={seconds}` | Events newer than `id`, at once if there are any, otherwise as soon as one arrives or after `wait` seconds (at most 300) with an empty list. |
 | `GET /v1/acme/account` | The ACME directory URL, the account URI and the contact; for Let's Encrypt also a CAA record value pinned to the account (RFC 8657). `404` before the account exists. |
@@ -1156,7 +1166,9 @@ Errors are JSON too: `{"error": "forbidden", "message": "..."}`.
   "retry_at": null,
   "next_check_at": "2026-12-10T20:00:05Z",
   "job": null,
-  "renewal": { "ari": true, "renew_before_days": 30, "check_interval_seconds": 43200 },
+  "export_in_sync": true,
+  "export_error": null,
+  "renewal": { "ari": true, "certbot_version": "5.10.0", "renew_before_days": 30, "check_interval_seconds": 43200 },
   "certificate": { "names": ["mail.example.com"], "not_after": "2027-03-10T07:00:00Z", "spki_sha256": "...", "...": "..." }
 }
 ```
@@ -1167,10 +1179,17 @@ Errors are JSON too: `{"error": "forbidden", "message": "..."}`.
   `last_error` has certbot's or the CA's reason, and a still valid
   certificate stays in use) or `rate_limited` (by the CA, or by
   `PROXY_API_ORDERS_PER_HOUR`; `retry_at` says when it is tried again).
-- `certificate` has the fields of the export's `meta.json` when the site is
-  exported, and the same description of the served certificate otherwise.
-- `renewal.ari`: certbot follows the CA's ACME Renewal Information (RFC 9773)
-  when the CA offers it, as Let's Encrypt does, and otherwise renews once two
+- `certificate` has the fields of the export's `meta.json` when the export
+  holds the served certificate, and the same description of the served
+  certificate otherwise.
+- `export_in_sync` says whether the export's `current` generation holds the
+  certificate nginx serves: `false` when an export failed (`export_error`
+  has the reason; it is retried at the next check), `null` when there is
+  nothing to export (the site is not exported, or its certificate is
+  self-signed).
+- `renewal.ari` is true when the bundled certbot (`certbot_version`, ARI since
+  4.1.0) follows the CA's ACME Renewal Information (RFC 9773). It does so when
+  the CA offers it, as Let's Encrypt does, and otherwise renews once two
   thirds of the certificate's lifetime have passed (30 days before expiry for
   a 90-day certificate). `renew_before_days` is `LE_RENEW_BEFORE_DAYS`, which
   decides at startup whether a certificate is current enough to keep.
@@ -1180,7 +1199,8 @@ Errors are JSON too: `{"error": "forbidden", "message": "..."}`.
 | Type | Data |
 |---|---|
 | `certificate.pending` | `host`: a certificate is about to be obtained for a site without one. |
-| `certificate.issued` | `host`, `generation` (of the export, or `null`), `key_changed`, `issuer_changed`, `not_after`. First issue and every renewal. |
+| `certificate.issued` | `host`, `generation` (of the export, or `null` when the site is not exported or its export failed), `key_changed`, `issuer_changed`, `not_after`. First issue and every renewal. |
+| `certificate.export_failed` | `host`, `error`, `generation` (the one the export still holds): nginx serves a certificate that the export does not have. Retried at every check; repeated at most once a day while it lasts. |
 | `certificate.failed` | `host`, `error`, `rate_limited`, `retry_at`. |
 | `certificate.expiring` | `host`, `not_after`: an attempt failed and the certificate expires within 7 days. At most once a day. |
 | `site.applied` | `host`, `owner`: a managed site was created or changed and nginx serves it. |
@@ -1701,6 +1721,12 @@ docker compose pull && docker compose up -d
 
 Note that a `ports:` change needs `docker compose up -d` to recreate the
 container — `docker compose restart` will not pick it up.
+
+**1.5.0 → 1.5.1** fixes how certificate exports fail and recover, and three
+details of the management API: a failed export is retried and reported
+(`export_in_sync`, `certificate.export_failed`), an export is checked on the
+copy it writes from, `renew` before the first certificate obtains it, and
+`renewal.ari` reflects the bundled certbot. Pull and recreate as above.
 
 **1.4.0 → 1.5.0** adds [managed sites](#managed-sites) to the management
 API (`PUT` and `DELETE /v1/sites/{host}`, `PROXY_API_UPSTREAMS`,

@@ -56,6 +56,12 @@ class CertbotFailureTest(unittest.TestCase):
 
 
 class HelpersTest(unittest.TestCase):
+    def test_certbot_version(self):
+        # The image's certbot follows ARI (4.1.0 and later).
+        v = proxy_api.certbot_version()
+        self.assertIsInstance(v, tuple)
+        self.assertGreaterEqual(v, proxy_api.CERTBOT_ARI_SINCE)
+
     def test_key_types(self):
         self.assertEqual(proxy_api.key_type_from_text("Public-Key: (256 bit)\nASN1 OID: prime256v1\nNIST CURVE: P-256"), "ecdsa-p256")
         self.assertEqual(proxy_api.key_type_from_text("Public-Key: (384 bit)\nASN1 OID: secp384r1"), "ecdsa-p384")

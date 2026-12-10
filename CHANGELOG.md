@@ -2,6 +2,19 @@
 
 All notable changes to `nginx-auto-tls-proxy` are recorded here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.5.1] - 2026-12-10
+
+Fixes in the certificate export and the management API, from a problem report
+by fiinu-mailer (found by reading the source). Pull and recreate the
+container; nothing to configure.
+
+### Fixed
+
+- A failed export went unnoticed: nginx served the renewed certificate while the export kept the old one, and with the management API `certificate.issued` named the export's old generation. The API now checks after every certificate job that the export holds the served certificate and exports again if not; when that fails too, it sends a new `certificate.export_failed` event (at most once a day while it lasts), `certificate.issued` names no generation, and the certificate's status shows `"export_in_sync": false` with `export_error` and describes the served certificate instead of the export's. With the API off, the renewal loop retries the exports after every renewal check. An export also still runs at every start.
+- The export could, in a narrow race, pair a key with another certificate: it checked the key against the files in `/ssl/<site>/` before taking its lock and copied them afterwards, so a deploy in between (a managed site's `PUT` exported outside the API's certbot serialization) could mix two certificates in one generation. It now takes the lock first, copies the files once, checks the key against the certificate and the chain against the certificate's issuer on that copy, and writes the generation from it; an export started by the API takes turns with certbot runs. A chain that does not start with the certificate's issuer is now refused.
+- `POST /v1/certificates/{host}/renew` before a site's first certificate ran `certbot renew`, which failed for want of a lineage, counted against `PROXY_API_ORDERS_PER_HOUR` and started the back-off. It now obtains the first certificate, as the scheduled check does.
+- `renewal.ari` in the certificate status only repeated whether ACME was on. It now says whether the bundled certbot follows ACME Renewal Information (4.1.0 and later), and the new `renewal.certbot_version` names the version.
+
 ## [1.5.0] - 2026-12-10
 
 Managed sites in the management API, the third and last part of fiinu-mailer's

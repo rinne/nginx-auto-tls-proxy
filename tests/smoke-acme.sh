@@ -100,7 +100,7 @@ services:
     depends_on: [pebble]
     networks:
       default:
-        aliases: [a.test, www.a.test, b.test, c.test, m.test, mta-sts.m.test, n.test]
+        aliases: [a.test, www.a.test, b.test, c.test, m.test, mta-sts.m.test, n.test, e.test]
     volumes:
       - "$TMP_DIR/ssl:/ssl"
       - "$TMP_DIR/export:/export"
@@ -209,6 +209,20 @@ a_spki="$(key_spki /export/a.test/current/privkey.pem)"
 [[ "$(meta a.test serial)" =~ ^\"[0-9a-f]{2}(:[0-9a-f]{2})+\"$ ]] || fail "meta.json serial format: $(meta a.test serial)"
 [[ "$(meta a.test issuer)" == *Pebble* ]] || fail "meta.json issuer"
 cmp -s <(px cat /export/a.test/current/fullchain.pem) <(px cat /ssl/a.test/ssl.crt) || fail "fullchain.pem differs from the served chain"
+
+# The export checks the copies it writes from: a key that does not belong to
+# the certificate, or a chain that does not start with its issuer, is refused,
+# and the export is left as it was.
+px sh -c 'cp /ssl/a.test/ssl.key /tmp/k && openssl ecparam -name prime256v1 -genkey -noout -out /ssl/a.test/ssl.key'
+out="$(px natp-cert-export a.test 2>&1)" && fail "an export with another certificate's key should fail"
+[[ "$out" == *"does not match the certificate"* ]] || fail "export with a foreign key: $out"
+px sh -c 'cp /tmp/k /ssl/a.test/ssl.key && cp /ssl/a.test/chain.crt /tmp/c && openssl x509 -in /ssl/a.test/ssl.crt -out /ssl/a.test/chain.crt'
+out="$(px natp-cert-export a.test 2>&1)" && fail "an export with a wrong chain should fail"
+[[ "$out" == *"does not start with the issuer"* ]] || fail "export with a wrong chain: $out"
+px sh -c 'cp /tmp/c /ssl/a.test/chain.crt && rm -f /tmp/k /tmp/c'
+[[ "$(px ls /export/a.test)" == $'current\ngen-000001' && "$(px readlink /export/a.test/current)" == gen-000001 ]] \
+    || fail "a refused export changed the export: $(px ls /export/a.test)"
+[[ -z "$(px sh -c 'ls -d /run/natp-cert-export.* 2>/dev/null' || true)" ]] || fail "the export left its private copies behind"
 
 # --- Key reuse across renewals ---
 px natp-certbot renew a.test --force >/dev/null 2>&1 || fail "forced renewal of a.test failed"
@@ -354,9 +368,12 @@ a_cert="$(body_of "$(mailer GET /v1/certificates/www.a.test)")"
 [[ "$(jget "$a_cert" host)" == '"a.test"' && "$(jget "$a_cert" state)" == '"valid"' ]] || fail "a.test certificate: $a_cert"
 [[ "$(jget "$a_cert" certificate.spki_sha256)" == "$(meta a.test spki_sha256)" ]] || fail "API and export disagree on a.test's key"
 [[ "$(jget "$a_cert" renewal.ari)" == true && "$(jget "$a_cert" next_check_at)" != null ]] || fail "a.test renewal info: $a_cert"
+[[ "$(jget "$a_cert" renewal.certbot_version)" =~ ^\"[0-9]+\.[0-9]+\.[0-9]+\"$ ]] || fail "a.test certbot version: $a_cert"
+[[ "$(jget "$a_cert" export_in_sync)" == true && "$(jget "$a_cert" export_error)" == null ]] || fail "a.test export state: $a_cert"
 c_cert="$(body_of "$(mailer GET /v1/certificates/c.test)")"
 [[ "$(jget "$c_cert" certificate.key_type)" == '"ecdsa-p384"' && "$(jget "$c_cert" certificate.issuer_spki_sha256)" != null ]] \
     || fail "c.test (not exported) certificate details: $c_cert"
+[[ "$(jget "$c_cert" export_in_sync)" == null ]] || fail "c.test is not exported: $c_cert"
 sites="$(body_of "$(mailer GET /v1/sites)")"
 [[ "$(jget "$sites" sites.0.host)" == '"a.test"' && "$(jget "$sites" sites.0.aliases)" == '["www.a.test"]' \
     && "$(jget "$sites" sites.0.source)" == '"env"' && "$(jget "$sites" sites.3.certificate.state)" == '"failed"' ]] \
@@ -523,6 +540,42 @@ last="$(jget "$(body_of "$(mailer GET '/v1/events?after=0')")" last_id)"
 expect_status 202 "$(mailer POST /v1/certificates/mta-sts.m.test/renew)" "renewal of a managed site by its owner"
 ev="$(wait_event "$last" certificate.issued m.test)"
 [[ "$(jget "$ev" data.key_changed)" == false && "$(meta m.test spki_sha256)" == "$m_spki" ]] || fail "managed renewal: $ev"
+
+# A failed export is noticed (here `current` is a directory, so it cannot be
+# switched): the certificate is issued and served, the status and an event
+# say the export is out of step, and the next export catches up.
+e_site='{"tls": {"export": true}, "http": {"default": {"action": "placeholder"}}}'
+last="$(jget "$(body_of "$(mailer GET '/v1/events?after=0')")" last_id)"
+px sh -c 'mkdir -p /export/e.test/current && touch /export/e.test/current/keep'
+expect_status 202 "$(put_site e.test "$e_site")" "an exported managed site"
+ev="$(wait_event "$last" certificate.export_failed e.test)"
+[[ "$(jget "$ev" data.error)" != null ]] || fail "certificate.export_failed without an error: $ev"
+ev="$(wait_event "$last" certificate.issued e.test)"
+[[ "$(jget "$ev" data.generation)" == null ]] || fail "certificate.issued names a generation the export does not hold: $ev"
+e_cert="$(body_of "$(mailer GET /v1/certificates/e.test)")"
+[[ "$(jget "$e_cert" state)" == '"valid"' && "$(jget "$e_cert" export_in_sync)" == false \
+    && "$(jget "$e_cert" export_error)" != null && "$(jget "$e_cert" certificate.issuer)" == *Pebble* ]] \
+    || fail "an export out of step should show in the status, with the served certificate: $e_cert"
+px rm -rf /export/e.test/current
+expect_status 200 "$(put_site e.test "$e_site")" "putting the same site again"
+e_cert="$(body_of "$(mailer GET /v1/certificates/e.test)")"
+[[ "$(jget "$e_cert" export_in_sync)" == true && "$(jget "$e_cert" export_error)" == null \
+    && "$(jget "$e_cert" certificate.generation)" != null ]] || fail "the export should catch up: $e_cert"
+cmp -s <(px cat /export/e.test/current/fullchain.pem) <(px cat /ssl/e.test/ssl.crt) || fail "e.test export differs from the served chain"
+expect_status 200 "$(mailer DELETE '/v1/sites/e.test?purge=true')" "removing e.test"
+
+# A renewal before the first certificate obtains it, instead of failing for
+# want of a lineage (here it still fails: the CA cannot reach f.test).
+last="$(jget "$(body_of "$(mailer GET '/v1/events?after=0')")" last_id)"
+expect_status 202 "$(put_site f.test '{}')" "a managed site the CA cannot validate"
+wait_event "$last" certificate.failed f.test >/dev/null
+last="$(jget "$(body_of "$(mailer GET '/v1/events?after=0')")" last_id)"
+expect_status 202 "$(mailer POST /v1/certificates/f.test/renew)" "renewing before the first certificate"
+ev="$(wait_event "$last" certificate.failed f.test)"
+[[ "$(jget "$ev" data.error)" != *lineage* ]] || fail "renewal before the first certificate ran certbot renew: $ev"
+logs="$("${COMPOSE[@]}" logs proxy 2>&1)"
+[[ "$logs" == *"certificate job force for f.test: issue f.test"* ]] || fail "renewal before the first certificate should issue"
+expect_status 200 "$(mailer DELETE '/v1/sites/f.test?purge=true')" "removing f.test"
 
 # Managed sites survive a restart. A stored site that no longer fits (here an
 # upstream its owner may not use) is left out and reported; the rest start.

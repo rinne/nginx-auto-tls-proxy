@@ -40,23 +40,38 @@ for f in "$src_key" "$src_full" "$src_chain"; do
     [[ -s "$f" ]] || { log "Export of $name skipped: $f is missing"; exit 0; }
 done
 
-# Self-signed: the certificate is its own issuer. Never exported.
-subject_hash="$(openssl x509 -in "$src_full" -noout -subject_hash 2>/dev/null)" \
-    || die "export of $name: cannot read $src_full"
-issuer_hash="$(openssl x509 -in "$src_full" -noout -issuer_hash 2>/dev/null)"
-if [[ "$subject_hash" == "$issuer_hash" ]]; then
-    exit 0
-fi
-
-# The key must belong to the certificate.
-key_spki="$(openssl pkey -in "$src_key" -pubout -outform DER 2>/dev/null | sha256sum | cut -d' ' -f1)"
-spki="$(spki_sha256_of_cert "$src_full")"
-[[ "$key_spki" == "$spki" ]] || die "export of $name: the key in $src_key does not match the certificate"
-
 # One export at a time (startup, deploy hook, management API).
 mkdir -p /run/lock
 exec 9>"/run/lock/natp-cert-export.lock"
 flock 9
+
+# Everything below works on private copies taken once, here: a deploy that
+# copies a new certificate into /ssl/<name> meanwhile cannot pair one
+# certificate's key with another certificate, because the copies are checked
+# against each other and the generation is written from them.
+stage="$(mktemp -d /run/natp-cert-export.XXXXXX)"
+trap 'rm -rf "$stage"' EXIT
+cp "$src_key" "$stage/privkey.pem"
+cp "$src_full" "$stage/fullchain.pem"
+cp "$src_chain" "$stage/chain.pem"
+
+# Self-signed: the certificate is its own issuer. Never exported.
+subject_hash="$(openssl x509 -in "$stage/fullchain.pem" -noout -subject_hash 2>/dev/null)" \
+    || die "export of $name: cannot read the certificate in $src_full"
+issuer_hash="$(openssl x509 -in "$stage/fullchain.pem" -noout -issuer_hash 2>/dev/null)"
+if [[ "$subject_hash" == "$issuer_hash" ]]; then
+    exit 0
+fi
+
+# The key must belong to the certificate, and the chain start with its issuer.
+key_spki="$(openssl pkey -in "$stage/privkey.pem" -pubout -outform DER 2>/dev/null | sha256sum | cut -d' ' -f1)"
+spki="$(spki_sha256_of_cert "$stage/fullchain.pem")"
+[[ "$key_spki" == "$spki" ]] \
+    || die "export of $name: the key in $src_key does not match the certificate in $src_full"
+chain_hash="$(openssl x509 -in "$stage/chain.pem" -noout -subject_hash 2>/dev/null)" \
+    || die "export of $name: cannot read the chain in $src_chain"
+[[ "$chain_hash" == "$issuer_hash" ]] \
+    || die "export of $name: the chain in $src_chain does not start with the issuer of the certificate in $src_full"
 
 host_dir="$export_dir/$name"
 if [[ ! -d "$export_dir" ]]; then
@@ -75,7 +90,7 @@ current="$(readlink "$host_dir/current" 2>/dev/null || true)"
 prev_dir=""
 if [[ "$current" =~ ^gen-[0-9]{6}$ && -d "$host_dir/$current" ]]; then
     prev_dir="$host_dir/$current"
-    if cmp -s "$src_full" "$prev_dir/fullchain.pem" && cmp -s "$src_key" "$prev_dir/privkey.pem"; then
+    if cmp -s "$stage/fullchain.pem" "$prev_dir/fullchain.pem" && cmp -s "$stage/privkey.pem" "$prev_dir/privkey.pem"; then
         exit 0
     fi
 fi
@@ -92,10 +107,10 @@ tmp="$host_dir/.$gen_name.tmp"
 
 mkdir "$tmp"
 chmod 0750 "$tmp"
-cp "$src_key" "$tmp/privkey.pem"
-openssl x509 -in "$src_full" -out "$tmp/cert.pem"
-cp "$src_chain" "$tmp/chain.pem"
-cp "$src_full" "$tmp/fullchain.pem"
+cp "$stage/privkey.pem" "$tmp/privkey.pem"
+openssl x509 -in "$stage/fullchain.pem" -out "$tmp/cert.pem"
+cp "$stage/chain.pem" "$tmp/chain.pem"
+cp "$stage/fullchain.pem" "$tmp/fullchain.pem"
 
 iso_date() {
     local v
