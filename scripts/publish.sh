@@ -176,6 +176,7 @@ if [[ "${SKIP_SMOKE:-0}" != "1" ]]; then
     tests/smoke.sh
     tests/smoke-php.sh
     tests/smoke-acme.sh
+    tests/unit.sh
 else
     echo "==> SKIP_SMOKE=1; not running smoke tests"
 fi

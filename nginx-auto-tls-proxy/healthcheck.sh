@@ -11,6 +11,11 @@ IFS= read -r status <&3 || exit 1
 [[ "$status" == HTTP/* ]] || exit 1
 exec 3<&- 3>&-
 
+# --- the management API (only when PROXY_API_ENABLE=1 started it) ---
+if [[ -f /run/proxy-api.pid ]]; then
+    kill -0 "$(cat /run/proxy-api.pid)" 2>/dev/null || exit 1
+fi
+
 # --- php-fpm responsiveness (only when FPM was started) ---
 if [[ -f /run/php-fpm.pid ]]; then
     kill -0 "$(cat /run/php-fpm.pid)" 2>/dev/null || exit 1

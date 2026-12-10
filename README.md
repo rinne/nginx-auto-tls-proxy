@@ -16,6 +16,7 @@ Self-contained nginx reverse proxy container with automatic per-site TLS, Let's 
 - Self-signed fallback certificates on cold start.
 - Optional Let's Encrypt issuance and renewal using HTTP-01 webroot challenges.
 - Optional key reuse across renewals, a choice of key type, and certificate export for co-located consumers such as a mail server (DANE-friendly, atomic generations).
+- An optional local management API on a Unix socket (off by default: no process, no socket) for certificate status, events, renewals and key rotation.
 - HTTP to HTTPS redirects while preserving ACME challenge handling.
 - Optional HSTS, OCSP stapling, basic auth files, real-ip trust, and proxy/body tuning.
 - Dry-run mode and Docker healthcheck.
@@ -138,6 +139,13 @@ docker compose -f dc/try/docker-compose.yaml down -v
 | `CERT_EXPORT_DIR` | `/ssl-export` | Directory, normally a volume of its own, to export certificates to for other containers. See [Exporting certificates](#exporting-certificates). |
 | `CERT_EXPORT_SITES` | `mail.example.com` | Comma-separated hosts, or `*`, whose certificates are exported to `CERT_EXPORT_DIR`. |
 | `CERT_EXPORT_GID` | `1001` | Numeric group that may read the export; default `0`. |
+| `PROXY_API_ENABLE` | `1` | Turns the [management API](#management-api) on. Off by default: no process runs and no socket exists. |
+| `PROXY_API_CLIENTS` | `mailer:/run/secrets/proxy_api_mailer` | Required with the API: comma-separated `name:token-file` pairs. Each file holds a client's bearer token, at least 32 characters. |
+| `PROXY_API_SOCKET` | `/run/proxy-api/api.sock` | The API's Unix socket (default shown). Never TCP. |
+| `PROXY_API_GID` | `1001` | Numeric group of the socket, mode `0660`; default `0`. |
+| `PROXY_API_SITES` | `mailer:mail.example.com\|mx.example.com` | Sites from the environment whose certificates a client may renew and rotate: `client:host\|host`, comma-separated per client. |
+| `PROXY_API_FORCE_INTERVAL` | `3600` | Seconds between forced renewals or rotations of one certificate through the API; default `3600`. |
+| `PROXY_API_ORDERS_PER_HOUR` | `20` | Ceiling on new certificate orders per hour that the API's scheduler places; default `20`. |
 | `LETSENCRYPT_RENEW_INTERVAL_SECONDS` | `43200` | Renewal loop interval. |
 | `LE_RENEW_BEFORE_DAYS` | `30` | Existing LE certs are reused until this close to expiry. |
 | `DRY_RUN` | `1` | Generates config, prints the site plan, runs `nginx -t`, and exits before starting nginx/certbot. |
@@ -1035,6 +1043,157 @@ Let's Encrypt's test CA. certbot keeps one account per server under
 `/ssl/letsencrypt`. The startup site plan shows certificates from a CA other
 than Let's Encrypt as `cert=ca`.
 
+## Management API
+
+An optional HTTP/1.1 + JSON API on a Unix domain socket, for a co-located
+service that needs to follow and steer the proxy's certificates: their state,
+their keys and issuers, renewals and key rotation, as they happen.
+
+It is **off unless `PROXY_API_ENABLE=1`**. Off means no API process and no
+socket at all; the certificate handling is then exactly as described above.
+The API is never bound to a TCP port and never reachable through ports 80 or
+443.
+
+```yaml
+services:
+  proxy:
+    image: timorinne/nginx-auto-tls-proxy:latest
+    volumes:
+      - ssl_certs:/ssl
+      - ssl_export:/ssl-export
+      - proxy_api:/run/proxy-api
+    environment:
+      STATIC_SITES: "mail.example.com"
+      LETSENCRYPT_EMAIL: "admin@example.com"
+      REUSE_CERT_KEYS: "mail.example.com"
+      CERT_EXPORT_DIR: "/ssl-export"
+      CERT_EXPORT_SITES: "mail.example.com"
+      CERT_EXPORT_GID: "1001"
+      PROXY_API_ENABLE: "1"
+      PROXY_API_CLIENTS: "mailer:/run/secrets/proxy_api_mailer"
+      PROXY_API_GID: "1001"
+      PROXY_API_SITES: "mailer:mail.example.com"
+    secrets:
+      - proxy_api_mailer
+
+  mailer:
+    image: example/mailer
+    group_add: ["1001"]
+    volumes:
+      - ssl_export:/ssl-export:ro
+      - proxy_api:/run/proxy-api
+    secrets:
+      - proxy_api_mailer
+
+secrets:
+  proxy_api_mailer:
+    file: ./secrets/proxy_api_mailer    # e.g. openssl rand -hex 32
+
+volumes:
+  ssl_certs:
+  ssl_export:
+  proxy_api:
+```
+
+### Access
+
+- **The socket** is created with mode `0660`, owner root and group
+  `PROXY_API_GID`; give it a volume of its own, shared only with the clients.
+  When its directory does not exist it is created `0750` with the same group.
+- **Clients** are named in `PROXY_API_CLIENTS`, each with a file holding its
+  bearer token (a Docker secret, at least 32 printable characters). Every
+  request needs `Authorization: Bearer <token>`; tokens are compared in
+  constant time, and a missing or wrong one gets `401`.
+- **Every client sees every site.** Certificate operations (renew, rotate)
+  need a grant: `PROXY_API_SITES=client:host|host`. Sites from the environment
+  are otherwise read-only through the API.
+- Request bodies are limited to 64 KiB, and every change is logged with the
+  client's name.
+
+```bash
+TOKEN="$(cat /run/secrets/proxy_api_mailer)"
+curl -sS --unix-socket /run/proxy-api/api.sock \
+    -H "Authorization: Bearer $TOKEN" http://localhost/v1/certificates/mail.example.com
+```
+
+### Endpoints
+
+| Method and path | Answer |
+|---|---|
+| `GET /v1/health` | `200` with `"status": "ok"` when nginx and the certificate scheduler are alive, else `503`. |
+| `GET /v1/sites` | All sites, with source, mode, aliases and certificate state in brief. |
+| `GET /v1/sites/{host}` | One site. |
+| `GET /v1/certificates` | The status of every certificate. |
+| `GET /v1/certificates/{host}` | One certificate's status (below). An alias names its site's certificate. |
+| `POST /v1/certificates/{host}/renew` | Renews now: `202`, the result arrives as an event. `403` without a grant, `429` with `Retry-After` within `PROXY_API_FORCE_INTERVAL` of the last forced operation, `409` without Let's Encrypt. |
+| `POST /v1/certificates/{host}/rotate-key` | One renewal with a new key; with key reuse on, the new key is kept afterwards. Answers as `renew`, and `409` before the first certificate from the CA. |
+| `GET /v1/events?after={id}&wait={seconds}` | Events newer than `id`, at once if there are any, otherwise as soon as one arrives or after `wait` seconds (at most 300) with an empty list. |
+| `GET /v1/acme/account` | The ACME directory URL, the account URI and the contact; for Let's Encrypt also a CAA record value pinned to the account (RFC 8657). `404` before the account exists. |
+
+Errors are JSON too: `{"error": "forbidden", "message": "..."}`.
+
+### Certificate status
+
+```json
+{
+  "host": "mail.example.com",
+  "state": "valid",
+  "acme": true,
+  "exported": true,
+  "last_attempt_at": "2026-12-10T08:00:00Z",
+  "last_success_at": "2026-12-10T08:00:05Z",
+  "last_error": null,
+  "last_error_type": null,
+  "retry_at": null,
+  "next_check_at": "2026-12-10T20:00:05Z",
+  "job": null,
+  "renewal": { "ari": true, "renew_before_days": 30, "check_interval_seconds": 43200 },
+  "certificate": { "names": ["mail.example.com"], "not_after": "2027-03-10T07:00:00Z", "spki_sha256": "...", "...": "..." }
+}
+```
+
+- `state` is `self-signed` (no CA certificate, nothing in progress),
+  `pending` (the first certificate is being obtained), `valid`, `renewing` (a
+  forced renewal or rotation is running), `failed` (the last attempt failed;
+  `last_error` has certbot's or the CA's reason, and a still valid
+  certificate stays in use) or `rate_limited` (by the CA, or by
+  `PROXY_API_ORDERS_PER_HOUR`; `retry_at` says when it is tried again).
+- `certificate` has the fields of the export's `meta.json` when the site is
+  exported, and the same description of the served certificate otherwise.
+- `renewal.ari`: certbot follows the CA's ACME Renewal Information (RFC 9773)
+  when the CA offers it, as Let's Encrypt does, and otherwise renews once two
+  thirds of the certificate's lifetime have passed (30 days before expiry for
+  a 90-day certificate). `renew_before_days` is `LE_RENEW_BEFORE_DAYS`, which
+  decides at startup whether a certificate is current enough to keep.
+
+### Events
+
+| Type | Data |
+|---|---|
+| `certificate.pending` | `host`: a certificate is about to be obtained for a site without one. |
+| `certificate.issued` | `host`, `generation` (of the export, or `null`), `key_changed`, `issuer_changed`, `not_after`. First issue and every renewal. |
+| `certificate.failed` | `host`, `error`, `rate_limited`, `retry_at`. |
+| `certificate.expiring` | `host`, `not_after`: an attempt failed and the certificate expires within 7 days. At most once a day. |
+
+Each event has an `id`, a `time`, a `type` and `data`. Ids only grow, also
+across restarts. Events are kept on `/ssl` (in `/ssl/proxy-api`, with the
+API's state) for at least 7 days or the last 1000, so a client that was down
+catches up from the last id it saw:
+
+```bash
+curl -sS --unix-socket /run/proxy-api/api.sock -H "Authorization: Bearer $TOKEN" \
+    "http://localhost/v1/events?after=41&wait=60"
+```
+
+### Scheduling with the API on
+
+While the API runs, it is the proxy's certificate scheduler, so that it knows
+every certificate's state: it does the startup work for each site (deploy a
+current certificate, otherwise obtain one), checks for renewal every
+`LETSENCRYPT_RENEW_INTERVAL_SECONDS`, and retries failures with a back-off
+from one hour up to a day, or at the time the CA names. The renewal decision
+itself is certbot's, as before; the bash renewal loop does not run.
+
 ## PHP-Enabled Sites
 
 The `:-php` image variant adds `php-fpm` so a subset of static sites can execute `.php` files.
@@ -1449,6 +1608,12 @@ docker compose pull && docker compose up -d
 Note that a `ports:` change needs `docker compose up -d` to recreate the
 container — `docker compose restart` will not pick it up.
 
+**1.3.0 → 1.4.0** adds the optional [management API](#management-api)
+(`PROXY_API_*`). Nothing changes unless `PROXY_API_ENABLE=1`: no process, no
+socket, and the generated configuration is still identical to 1.2.3's. Other
+`PROXY_API_*` settings without it only log that they are ignored. Pull and
+recreate as above.
+
 **1.2.3 → 1.3.0** adds key reuse across renewals (`REUSE_CERT_KEYS`), a
 choice of key type (`CERT_KEY_TYPE`), certificate export for other containers
 (`CERT_EXPORT_DIR`, `CERT_EXPORT_SITES`, `CERT_EXPORT_GID`) and other ACME
@@ -1599,13 +1764,14 @@ docker run --rm \
 
 ## Test
 
-Three smoke scripts and a configuration comparison. The plain-image smoke verifies static hosting, custom roots, proxying, TLS fallback, redirects, ACME challenge serving, healthcheck, WebSocket proxy config, and the "plain image rejects `STATIC_PHP_SITES`" failure mode. The `-php` smoke reruns the static/proxy assertions on the `-php` image and adds PHP execution, version, FastCGI `/ping`, the "no PHP execution on plain `STATIC_SITES`" negative, and the hardening defaults.
+Three smoke scripts, a configuration comparison and unit tests. The plain-image smoke verifies static hosting, custom roots, proxying, TLS fallback, redirects, ACME challenge serving, healthcheck, WebSocket proxy config, and the "plain image rejects `STATIC_PHP_SITES`" failure mode. The `-php` smoke reruns the static/proxy assertions on the `-php` image and adds PHP execution, version, FastCGI `/ping`, the "no PHP execution on plain `STATIC_SITES`" negative, and the hardening defaults.
 
 ```bash
 tests/smoke.sh
 tests/smoke-php.sh
 tests/smoke-acme.sh
 tests/compare-config.sh
+tests/unit.sh
 ```
 
 `tests/smoke-acme.sh` issues and renews real certificates from
@@ -1613,7 +1779,12 @@ tests/compare-config.sh
 HTTP-01 validation over the compose network. It covers key reuse and rotation,
 key types, and the export: generations, permissions, `meta.json`, pruning, a
 reader that must never see a mismatched key and certificate while renewals
-run, and that restarts and self-signed certificates export nothing.
+run, and that restarts and self-signed certificates export nothing. On the
+same stack it then checks that the management API is off by default, and
+with it on: socket permissions, authentication, grants, status, forced
+renewal and key rotation through events, the rate limit, the ACME account,
+long polling, and events surviving a restart. `tests/unit.sh` runs the API
+daemon's unit tests in the built image.
 
 `tests/compare-config.sh [version]` runs a set of configurations that use none
 of the settings added since a baseline release (default 1.2.3) through
@@ -1621,8 +1792,8 @@ of the settings added since a baseline release (default 1.2.3) through
 generated nginx and PHP configuration is byte for byte the same: the check
 that new features change nothing unless configured.
 
-`scripts/publish.sh` runs the three smoke tests before publishing; CI runs all
-four.
+`scripts/publish.sh` runs the three smoke tests and the unit tests before
+publishing; CI runs all five.
 
 The HTTP/3 assertions run from a small Debian-based curl sidecar built from `tests/h3client/` and reach the proxy over the compose network, so no UDP port needs publishing. Alpine's curl package, and therefore the one inside the image under test, is built without HTTP/3 as of curl 8.21, and host curl builds rarely have it either.
 
@@ -1685,6 +1856,7 @@ tests/smoke.sh             end-to-end Docker smoke test (plain image)
 tests/smoke-php.sh         end-to-end Docker smoke test (-php image)
 tests/smoke-acme.sh        issuance, key reuse and export against Pebble
 tests/compare-config.sh    generated configuration against a baseline release
+tests/unit.sh, tests/unit/ unit tests of the management API daemon
 tests/h3client/            Debian curl sidecar with HTTP/3 for the smoke tests' QUIC probes
 CHANGELOG.md               release notes
 ROADMAP.md                 (local-only) design and maintenance notes

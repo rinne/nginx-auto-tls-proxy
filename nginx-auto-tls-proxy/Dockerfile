@@ -108,6 +108,7 @@ COPY certbot-deploy.sh /usr/local/bin/certbot-deploy.sh
 COPY natp-certbot      /usr/local/bin/natp-certbot
 COPY natp-cert-export  /usr/local/bin/natp-cert-export
 COPY lib/certlib.sh    /usr/local/lib/nginx-auto-tls-proxy/certlib.sh
+COPY proxy_api.py      /usr/local/lib/nginx-auto-tls-proxy/proxy_api.py
 COPY healthcheck.sh    /usr/local/bin/healthcheck.sh
 COPY php/              /opt/nginx-auto-tls-proxy/php-templates/
 

@@ -115,6 +115,13 @@ for _ in $(seq 1 30); do
 done
 "${COMPOSE[@]}" exec -T proxy /usr/local/bin/healthcheck.sh
 
+# The management API is off by default: no process, no socket, no API
+# configuration.
+api_off="$("${COMPOSE[@]}" exec -T proxy sh -c 'ps -o args; ls -d /run/proxy-api /etc/nginx-auto-tls-proxy/api 2>&1' || true)"
+[[ "$api_off" == *proxy_api* || "$api_off" != *"/run/proxy-api: No such file"* \
+    || "$api_off" != *"/etc/nginx-auto-tls-proxy/api: No such file"* ]] \
+    && { printf 'FAIL: the management API must be off by default:\n%s\n' "$api_off"; exit 1; }
+
 "${COMPOSE[@]}" exec -T proxy sh -c \
     'mkdir -p /var/www/acme/.well-known/acme-challenge && printf challenge-ok > /var/www/acme/.well-known/acme-challenge/smoke-token'
 
@@ -1485,6 +1492,62 @@ cert_neg 'CERT_EXPORT_GID must be a numeric group id' -e CERT_EXPORT_DIR="/expor
 cert_neg 'LETSENCRYPT_SERVER must be an https:// ACME directory URL' -e LETSENCRYPT_SERVER="http://acme.local/dir"
 cert_neg 'LETSENCRYPT_SERVER and LETSENCRYPT_STAGING=1 both choose the ACME server' \
     -e LETSENCRYPT_SERVER="https://acme.local/dir" -e LETSENCRYPT_STAGING=1
+
+# --- The management API (DRY_RUN and the running stack) ---
+# The API itself is exercised in tests/smoke-acme.sh; its default (off) is
+# checked on the main stack above.
+api_on_log="$(docker run --rm -e DRY_RUN=1 \
+    -e STATIC_SITES="a.local,b.local" -e SITE_ALIASES="a.local:www.a.local" \
+    -e PROXY_API_ENABLE=1 -e PROXY_API_GID=4243 \
+    -e PROXY_API_CLIENTS="mailer:/tmp/mailer.token, ops:/tmp/ops.token" \
+    -e PROXY_API_SITES="mailer:www.a.local|b.local,ops:b.local" \
+    --entrypoint bash "$PORT_IMG" -c '
+printf "%s\n" 0123456789abcdef0123456789abcdef > /tmp/mailer.token
+printf "%s\n" fedcba9876543210fedcba9876543210 > /tmp/ops.token
+/entrypoint.sh 2>&1 || exit 1
+python3 -I -c "import json, sys; c = json.load(open(sys.argv[1])); print(\"grants\", json.dumps(c[\"site_grants\"], sort_keys=True)); print(\"socket\", c[\"socket\"], c[\"gid\"], sorted(c[\"clients\"]))" \
+    /etc/nginx-auto-tls-proxy/api/config.json
+stat -c "config %a" /etc/nginx-auto-tls-proxy/api/config.json
+')" || { printf 'FAIL: API settings were rejected\n%s\n' "$api_on_log"; exit 1; }
+for want in \
+    'Management API: on, socket /run/proxy-api/api.sock (mode 0660, group 4243), clients: mailer,ops' \
+    'grants {"mailer": \["a.local", "b.local"\], "ops": \["b.local"\]}' \
+    "socket /run/proxy-api/api.sock 4243 \['mailer', 'ops'\]" \
+    'config 600'; do
+    grep -q -- "$want" <<< "$api_on_log" || { printf 'FAIL: API dry run: expected %s\n%s\n' "$want" "$api_on_log"; exit 1; }
+done
+grep -q '0123456789abcdef' <<< "$api_on_log" && { printf 'FAIL: a token appeared in the output\n'; exit 1; }
+
+api_neg() {
+    local expect="$1"
+    shift
+    local out
+    out="$(docker run --rm -e DRY_RUN=1 -e STATIC_SITES="a.local" -e PROXY_API_ENABLE=1 "$@" \
+        --entrypoint bash "$PORT_IMG" -c '
+printf "%s\n" 0123456789abcdef0123456789abcdef > /tmp/good.token
+printf "%s\n" short > /tmp/short.token
+exec /entrypoint.sh' 2>&1)" && { printf 'FAIL: should have been rejected: %s\n' "$*"; exit 1; }
+    grep -qF -- "$expect" <<< "$out" \
+        || { printf 'FAIL: expected "%s" for %s, got:\n%s\n' "$expect" "$*" "$out"; exit 1; }
+}
+api_neg 'PROXY_API_ENABLE=1 needs PROXY_API_CLIENTS'
+api_neg 'token file of mailer is missing or unreadable: /tmp/none.token' -e PROXY_API_CLIENTS="mailer:/tmp/none.token"
+api_neg 'token of mailer (/tmp/short.token) must be at least 32 printable characters' -e PROXY_API_CLIENTS="mailer:/tmp/short.token"
+api_neg 'PROXY_API_CLIENTS name must be' -e PROXY_API_CLIENTS="Mailer:/tmp/good.token"
+api_neg 'PROXY_API_CLIENTS lists mailer twice' -e PROXY_API_CLIENTS="mailer:/tmp/good.token,mailer:/tmp/good.token"
+api_neg 'PROXY_API_SITES names a client that is not in PROXY_API_CLIENTS: ops' \
+    -e PROXY_API_CLIENTS="mailer:/tmp/good.token" -e PROXY_API_SITES="ops:a.local"
+api_neg 'PROXY_API_SITES host must be a configured site or alias: nope.local' \
+    -e PROXY_API_CLIENTS="mailer:/tmp/good.token" -e PROXY_API_SITES="mailer:nope.local"
+api_neg 'PROXY_API_SOCKET must not be inside /ssl' -e PROXY_API_CLIENTS="mailer:/tmp/good.token" -e PROXY_API_SOCKET="/ssl/api.sock"
+api_neg 'PROXY_API_SOCKET must be an absolute path below a directory' -e PROXY_API_CLIENTS="mailer:/tmp/good.token" -e PROXY_API_SOCKET="/api.sock"
+api_neg 'PROXY_API_GID must be a numeric group id' -e PROXY_API_CLIENTS="mailer:/tmp/good.token" -e PROXY_API_GID="mail"
+api_neg 'PROXY_API_ORDERS_PER_HOUR must be a positive integer' -e PROXY_API_CLIENTS="mailer:/tmp/good.token" -e PROXY_API_ORDERS_PER_HOUR=0
+# Anything but 1 is off, with a warning, as for the other switches.
+api_yes="$(docker run --rm -e DRY_RUN=1 -e STATIC_SITES="a.local" -e PROXY_API_ENABLE=yes "$PORT_IMG" 2>&1)" \
+    || { printf 'FAIL: PROXY_API_ENABLE=yes should only warn\n%s\n' "$api_yes"; exit 1; }
+grep -q 'PROXY_API_ENABLE=yes is treated as 0 (off)' <<< "$api_yes" \
+    || { printf 'FAIL: PROXY_API_ENABLE=yes should warn that it is off\n%s\n' "$api_yes"; exit 1; }
 
 # --- Negative: plain image must reject STATIC_PHP_SITES with a clear error. ---
 NEG_COMPOSE_FILE="$TMP_DIR/docker-compose-php-negative.yaml"

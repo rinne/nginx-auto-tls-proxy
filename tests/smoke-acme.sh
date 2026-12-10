@@ -4,6 +4,9 @@
 # (REUSE_CERT_KEYS), key types (CERT_KEY_TYPE) and certificate export
 # (CERT_EXPORT_*): generations, the atomic switch, permissions, meta.json,
 # pruning, and that restarts and self-signed certificates export nothing.
+# Then the management API (PROXY_API_*) on the same stack: off by default (no
+# process, no socket), and when on its authentication, permissions, status,
+# forced renewal, key rotation, rate limit and event stream.
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -38,6 +41,11 @@ docker cp "$_pebble:/test/certs/pebble.minica.pem" "$TMP_DIR/minica.pem" >/dev/n
 docker cp "$_pebble:/test/certs/localhost" "$TMP_DIR/pebble-certs" >/dev/null
 docker rm "$_pebble" >/dev/null
 chmod 644 "$TMP_DIR/minica.pem"
+mkdir -p "$TMP_DIR/secrets"
+MAILER_TOKEN="$(od -An -tx1 -N24 /dev/urandom | tr -d ' \n')"
+OTHER_TOKEN="$(od -An -tx1 -N24 /dev/urandom | tr -d ' \n')"
+printf '%s\n' "$MAILER_TOKEN" > "$TMP_DIR/secrets/mailer"
+printf '%s\n' "$OTHER_TOKEN" > "$TMP_DIR/secrets/other"
 
 # Pebble validates HTTP-01 on port 80 of the names, which Docker's DNS resolves
 # to the proxy through its network aliases. d.test has no alias: its
@@ -80,6 +88,8 @@ services:
       - "$TMP_DIR/ssl:/ssl"
       - "$TMP_DIR/export:/export"
       - "$TMP_DIR/minica.pem:/minica.pem:ro"
+      - "$TMP_DIR/secrets:/secrets:ro"
+      - "api_socket:/run/proxy-api"
     environment:
       STATIC_SITES: "a.test,b.test,c.test,d.test"
       SITE_ALIASES: "a.test:www.a.test"
@@ -91,6 +101,12 @@ services:
       CERT_EXPORT_DIR: "/export"
       CERT_EXPORT_SITES: "a.test,b.test,d.test"
       CERT_EXPORT_GID: "4242"
+      PROXY_API_ENABLE: "\${SMOKE_API-0}"
+      PROXY_API_CLIENTS: "mailer:/secrets/mailer, other:/secrets/other"
+      PROXY_API_SITES: "mailer:www.a.test|b.test"
+      PROXY_API_GID: "4243"
+volumes:
+  api_socket:
 EOF
 
 px() { "${COMPOSE[@]}" exec -T proxy "$@"; }
@@ -135,6 +151,13 @@ done
 plan="$("${COMPOSE[@]}" logs --no-color proxy)"
 grep -q 'a.test mode=static .* key-type=ecdsa-p256 reuse-key=on export=on' <<< "$plan" \
     || fail "site plan does not show a.test's certificate settings"
+
+# --- The management API is off by default: no process, no socket ---
+grep -q 'PROXY_API_CLIENTS is ignored: the management API is off' <<< "$plan" \
+    || fail "PROXY_API_CLIENTS without PROXY_API_ENABLE=1 should be reported as ignored"
+[[ "$(px ps -o args)" == *proxy_api* ]] && fail "the API daemon runs although PROXY_API_ENABLE is unset"
+[[ -z "$(px ls -A /run/proxy-api)" ]] || fail "the socket directory should be empty with the API off"
+px test -e /etc/nginx-auto-tls-proxy/api && fail "API configuration written with the API off"
 
 # --- Export layout, permissions and meta.json ---
 [[ "$(current_gen a.test)" == "gen-000001" ]] || fail "a.test current is '$(current_gen a.test)', expected gen-000001"
@@ -255,5 +278,146 @@ a_spki3="$(meta a.test spki_sha256)"
 SMOKE_REUSE="" SMOKE_KEY_TYPE="ecdsa-p384,b.test:rsa-2048,c.test:ecdsa-p384" \
     "${COMPOSE[@]}" exec -T proxy natp-certbot renew a.test --force >/dev/null 2>&1 || fail "renewal without reuse failed"
 [[ "$(meta a.test spki_sha256)" != "$a_spki3" ]] || fail "without reuse the renewal should make a new key"
+
+# --- The management API ---
+API_ENV=(env SMOKE_API=1 SMOKE_REUSE="a.test,b.test" SMOKE_KEY_TYPE="ecdsa-p384,b.test:rsa-2048,c.test:ecdsa-p384")
+"${API_ENV[@]}" "${COMPOSE[@]}" up -d >/dev/null 2>&1
+wait_ready 1
+
+# api <client-token|-> <method> <path> [curl args...]: status line, headers and
+# body, as a member of the socket's group.
+api() {
+    local token="$1" method="$2" path="$3"
+    shift 3
+    local auth=()
+    [[ "$token" != "-" ]] && auth=(-H "Authorization: Bearer $token")
+    "${COMPOSE[@]}" exec -T -u 10001:4243 proxy curl -sS -i --unix-socket /run/proxy-api/api.sock \
+        -X "$method" "${auth[@]}" "$@" "http://localhost$path"
+}
+status_of() { sed -n '1s/^HTTP\/1.1 \([0-9]*\).*/\1/p' <<< "$1"; }
+body_of() { sed '1,/^\r\{0,1\}$/d' <<< "$1"; }
+# jget <json> <dotted.path>: a value as JSON (strings quoted).
+jget() {
+    python3 -c 'import json, sys
+v = json.loads(sys.argv[1])
+for k in sys.argv[2].split(".") if sys.argv[2] else []:
+    v = v[int(k)] if isinstance(v, list) else v[k]
+print(json.dumps(v))' "$1" "$2"
+}
+mailer() { api "$MAILER_TOKEN" "$@"; }
+expect_status() {
+    local want="$1" resp="$2" what="$3"
+    [[ "$(status_of "$resp")" == "$want" ]] || fail "$what: expected HTTP $want, got:
+$resp"
+}
+
+[[ "$(px stat -c '%a %u:%g' /run/proxy-api/api.sock)" == "660 0:4243" ]] \
+    || fail "socket mode/owner: $(px stat -c '%a %u:%g' /run/proxy-api/api.sock)"
+"${COMPOSE[@]}" exec -T -u 10001:4299 proxy curl -sS --unix-socket /run/proxy-api/api.sock \
+    http://localhost/v1/health >/dev/null 2>&1 && fail "a user outside PROXY_API_GID reached the socket"
+expect_status 401 "$(api - GET /v1/health)" "no token"
+expect_status 401 "$(api "${MAILER_TOKEN}x" GET /v1/health)" "wrong token"
+resp="$(mailer GET /v1/health)"
+expect_status 200 "$resp" "health"
+[[ "$(jget "$(body_of "$resp")" status)" == '"ok"' ]] || fail "health: $resp"
+grep -q 'Management API: on, socket /run/proxy-api/api.sock (mode 0660, group 4243), clients: mailer,other' \
+    <<< "$("${COMPOSE[@]}" logs --no-color proxy)" || fail "the startup summary does not show the API"
+
+# The scheduler handles startup: valid certificates stay, d.test fails.
+for _ in $(seq 1 120); do
+    d_cert="$(body_of "$(mailer GET /v1/certificates/d.test)")"
+    [[ "$(jget "$d_cert" state)" == '"failed"' ]] && break
+    sleep 1
+done
+[[ "$(jget "$d_cert" state)" == '"failed"' ]] || fail "d.test should be failed: $d_cert"
+[[ "$(jget "$d_cert" last_error)" == *d.test* ]] || fail "d.test last_error: $(jget "$d_cert" last_error)"
+[[ "$(jget "$d_cert" retry_at)" != null ]] || fail "d.test should have a retry time"
+a_cert="$(body_of "$(mailer GET /v1/certificates/www.a.test)")"
+[[ "$(jget "$a_cert" host)" == '"a.test"' && "$(jget "$a_cert" state)" == '"valid"' ]] || fail "a.test certificate: $a_cert"
+[[ "$(jget "$a_cert" certificate.spki_sha256)" == "$(meta a.test spki_sha256)" ]] || fail "API and export disagree on a.test's key"
+[[ "$(jget "$a_cert" renewal.ari)" == true && "$(jget "$a_cert" next_check_at)" != null ]] || fail "a.test renewal info: $a_cert"
+c_cert="$(body_of "$(mailer GET /v1/certificates/c.test)")"
+[[ "$(jget "$c_cert" certificate.key_type)" == '"ecdsa-p384"' && "$(jget "$c_cert" certificate.issuer_spki_sha256)" != null ]] \
+    || fail "c.test (not exported) certificate details: $c_cert"
+sites="$(body_of "$(mailer GET /v1/sites)")"
+[[ "$(jget "$sites" sites.0.host)" == '"a.test"' && "$(jget "$sites" sites.0.aliases)" == '["www.a.test"]' \
+    && "$(jget "$sites" sites.0.source)" == '"env"' && "$(jget "$sites" sites.3.certificate.state)" == '"failed"' ]] \
+    || fail "site list: $sites"
+expect_status 404 "$(mailer GET /v1/sites/nope.test)" "unknown site"
+expect_status 404 "$(mailer GET /v1/nothing)" "unknown endpoint"
+expect_status 405 "$(mailer DELETE /v1/health)" "wrong method"
+expect_status 413 "$(head -c 70000 /dev/zero | mailer POST /v1/certificates/a.test/renew --data-binary @-)" "oversized body"
+events="$(body_of "$(mailer GET '/v1/events?after=0')")"
+python3 -c 'import json, sys
+ev = json.loads(sys.argv[1])["events"]
+kinds = [(e["type"], e["data"].get("host")) for e in ev]
+assert ("certificate.pending", "d.test") in kinds, kinds
+assert ("certificate.failed", "d.test") in kinds, kinds
+assert [e["id"] for e in ev] == sorted(e["id"] for e in ev), "events out of order"' "$events" || fail "events: $events"
+last="$(jget "$events" last_id)"
+
+# Only granted clients may force operations; aliases name their site.
+expect_status 403 "$(api "$OTHER_TOKEN" POST /v1/certificates/a.test/renew)" "renewal by a client without a grant"
+expect_status 403 "$(mailer POST /v1/certificates/c.test/renew)" "renewal of a site not granted"
+# wait_event <after> <type> <host>: the first such event, waiting for it.
+wait_event() {
+    local after="$1" type="$2" host="$3" body found
+    for _ in $(seq 1 6); do
+        body="$(body_of "$(mailer GET "/v1/events?after=$after&wait=30")")"
+        found="$(python3 -c 'import json, sys
+for e in json.loads(sys.argv[1])["events"]:
+    if e["type"] == sys.argv[2] and e["data"].get("host") == sys.argv[3]:
+        print(json.dumps(e)); break' "$body" "$type" "$host")"
+        [[ -n "$found" ]] && { printf '%s' "$found"; return 0; }
+        after="$(jget "$body" last_id)"
+    done
+    fail "no $type event for $host"
+}
+a_spki="$(meta a.test spki_sha256)"
+expect_status 202 "$(mailer POST /v1/certificates/www.a.test/renew)" "renewal"
+ev="$(wait_event "$last" certificate.issued a.test)"
+[[ "$(jget "$ev" data.key_changed)" == false ]] || fail "a forced renewal with reuse changed the key: $ev"
+[[ "$(jget "$ev" data.generation)" == "$(meta a.test generation)" ]] || fail "issued event generation: $ev"
+[[ "$(meta a.test spki_sha256)" == "$a_spki" ]] || fail "the key changed"
+resp="$(mailer POST /v1/certificates/a.test/renew)"
+expect_status 429 "$resp" "a second forced renewal within PROXY_API_FORCE_INTERVAL"
+grep -qi '^Retry-After: [0-9]' <<< "$resp" || fail "429 without Retry-After: $resp"
+
+# rotate-key: one new key, then reuse continues.
+last="$(jget "$(body_of "$(mailer GET '/v1/events?after=0')")" last_id)"
+b_spki="$(meta b.test spki_sha256)"
+expect_status 202 "$(mailer POST /v1/certificates/b.test/rotate-key)" "key rotation"
+ev="$(wait_event "$last" certificate.issued b.test)"
+[[ "$(jget "$ev" data.key_changed)" == true && "$(jget "$ev" data.issuer_changed)" == false ]] \
+    || fail "rotation event: $ev"
+b_spki2="$(meta b.test spki_sha256)"
+[[ "$b_spki2" != "$b_spki" ]] || fail "rotate-key did not change the key"
+px natp-certbot renew b.test --force >/dev/null 2>&1 || fail "renewal after rotation failed"
+[[ "$(meta b.test spki_sha256)" == "$b_spki2" ]] || fail "reuse did not continue after rotate-key"
+
+# The ACME account, for CAA accounturi.
+account="$(body_of "$(mailer GET /v1/acme/account)")"
+regr_uri="$(px sh -c 'cat /ssl/letsencrypt/config/accounts/pebble:14000/dir/*/regr.json')"
+[[ "$(jget "$account" account_uri)" == "$(jget "$regr_uri" uri)" ]] || fail "account: $account"
+[[ "$(jget "$account" directory)" == '"https://pebble:14000/dir"' \
+    && "$(jget "$account" contact)" == '["mailto:smoke@example.com"]' ]] || fail "account: $account"
+
+# A long poll with nothing new answers empty when the wait is over.
+last="$(jget "$(body_of "$(mailer GET '/v1/events?after=0')")" last_id)"
+t0="$(date +%s)"
+body="$(body_of "$(mailer GET "/v1/events?after=$last&wait=2")")"
+[[ "$(jget "$body" events)" == "[]" && $(( $(date +%s) - t0 )) -ge 2 ]] || fail "long poll: $body"
+
+# Events survive a restart; ids carry on.
+first="$(jget "$(body_of "$(mailer GET '/v1/events?after=0')")" events.0.id)"
+"${API_ENV[@]}" "${COMPOSE[@]}" restart proxy >/dev/null
+wait_ready 2
+for _ in $(seq 1 30); do
+    body="$(body_of "$(mailer GET "/v1/events?after=0")" 2>/dev/null)" && [[ -n "$body" ]] && break
+    sleep 1
+done
+[[ "$(jget "$body" events.0.id)" == "$first" ]] || fail "events were lost in the restart: $body"
+ev="$(wait_event "$last" certificate.failed d.test)"
+[[ "$(jget "$ev" id)" -gt "$last" ]] || fail "event ids restarted: $ev"
 
 printf 'acme smoke test passed\n'

@@ -311,34 +311,6 @@ cert_source() {
     fi
 }
 
-cert_has_domain() {
-    local cert="$1"
-    local domain="$2"
-    openssl x509 -in "$cert" -noout -ext subjectAltName 2>/dev/null \
-        | tr ',' '\n' \
-        | tr -d ' ' \
-        | grep -Fxq "DNS:$domain"
-}
-
-le_cert_current_for_site() {
-    local site="$1"
-    local cert="$CERTBOT_CONFIG_DIR/live/$site/fullchain.pem"
-    [[ -f "$cert" ]] || return 1
-    openssl x509 -in "$cert" -checkend "$LE_RENEW_BEFORE_SECONDS" -noout >/dev/null 2>&1 || return 1
-    cert_has_domain "$cert" "$site" || return 1
-    local alias
-    for alias in $(site_aliases "$site"); do
-        cert_has_domain "$cert" "$alias" || return 1
-    done
-}
-
-deploy_existing_le_cert() {
-    local site="$1"
-    local lineage="$CERTBOT_CONFIG_DIR/live/$site"
-    [[ -d "$lineage" ]] || return 1
-    RENEWED_LINEAGE="$lineage" /usr/local/bin/certbot-deploy.sh || return 1
-}
-
 # Whitespace around a setting's value is ignored, line breaks included:
 # `HSTS_MAX_AGE=" 31536000"` and a YAML block scalar ending in a newline mean
 # the same as the bare value. Done once here, before anything reads them, so
@@ -356,6 +328,8 @@ for _setting in \
     LETSENCRYPT_EMAIL LETSENCRYPT_DISABLE LETSENCRYPT_STAGING \
     LETSENCRYPT_SERVER LETSENCRYPT_RENEW_INTERVAL_SECONDS LE_RENEW_BEFORE_DAYS \
     REUSE_CERT_KEYS CERT_KEY_TYPE CERT_EXPORT_DIR CERT_EXPORT_SITES CERT_EXPORT_GID \
+    PROXY_API_ENABLE PROXY_API_SOCKET PROXY_API_GID PROXY_API_CLIENTS PROXY_API_SITES \
+    PROXY_API_FORCE_INTERVAL PROXY_API_ORDERS_PER_HOUR \
     PHP_MEMORY_LIMIT PHP_MAX_EXECUTION_TIME PHP_FPM_PROFILE \
     DRY_RUN; do
     [[ -n "${!_setting+isset}" ]] && printf -v "$_setting" '%s' "$(trim_spaces "${!_setting}")"
@@ -363,7 +337,7 @@ done
 
 # On/off switches that are only ever compared with "1". Anything else has
 # always meant off; say so instead of silently ignoring, e.g., "true".
-for _setting in DRY_RUN LETSENCRYPT_DISABLE LETSENCRYPT_STAGING; do
+for _setting in DRY_RUN LETSENCRYPT_DISABLE LETSENCRYPT_STAGING PROXY_API_ENABLE; do
     case "${!_setting:-}" in
         ""|0|1) ;;
         *) warn "$_setting=${!_setting} is treated as 0 (off); set it to 1 to turn it on" ;;
@@ -412,7 +386,7 @@ declare -a REDIRECT_SITES_ARR=()
 declare -a TLS_TERM_SITES_ARR=()
 declare -a ALL_SITES=()
 # Scratch arrays filled by split_list.
-declare -a _parts=() _fields=() _ip_groups=() _ips=() _real_ip_sources=()
+declare -a _parts=() _fields=() _ip_groups=() _ips=() _real_ip_sources=() _hosts=()
 
 # Static sites: STATIC_SITES=domain.com,domain2.com
 if [[ -n "${STATIC_SITES:-}" ]]; then
@@ -818,7 +792,6 @@ is_safe_duration "$PROXY_SEND_TIMEOUT" || die "PROXY_SEND_TIMEOUT must look like
 [[ "$REAL_IP_HEADER" =~ ^[A-Za-z0-9-]+$ ]] || die "REAL_IP_HEADER must be an HTTP header name"
 is_positive_int "$LETSENCRYPT_RENEW_INTERVAL_SECONDS" || die "LETSENCRYPT_RENEW_INTERVAL_SECONDS must be a positive integer"
 is_positive_int "$LE_RENEW_BEFORE_DAYS" || die "LE_RENEW_BEFORE_DAYS must be a positive integer"
-LE_RENEW_BEFORE_SECONDS=$((LE_RENEW_BEFORE_DAYS * 86400))
 if [[ -n "${LETSENCRYPT_SERVER:-}" ]]; then
     if [[ "$LETSENCRYPT_SERVER" != https://* ]] || ! is_safe_url "$LETSENCRYPT_SERVER"; then
         die "LETSENCRYPT_SERVER must be an https:// ACME directory URL; got: $LETSENCRYPT_SERVER"
@@ -1084,6 +1057,85 @@ if [[ -n "${CERT_EXPORT_DIR:-}" ]]; then
     [[ -n "${CERT_EXPORT_SITES:-}" ]] && cert_site_list CERT_EXPORT_SITES CERT_EXPORT_MAP
 elif [[ -n "${CERT_EXPORT_SITES:-}" ]]; then
     die "CERT_EXPORT_SITES needs CERT_EXPORT_DIR, the directory to export to"
+fi
+
+# The management API (PROXY_API_*): off unless PROXY_API_ENABLE=1. Off means
+# no process and no socket; the other PROXY_API_* settings are then ignored.
+PROXY_API_ENABLED=0
+PROXY_API_CONFIG=/etc/nginx-auto-tls-proxy/api/config.json
+declare -A PROXY_API_CLIENT_MAP=()
+declare -A PROXY_API_GRANTS=()
+if [[ "${PROXY_API_ENABLE:-0}" == "1" ]]; then
+    PROXY_API_ENABLED=1
+    PROXY_API_SOCKET="${PROXY_API_SOCKET:-/run/proxy-api/api.sock}"
+    PROXY_API_GID="${PROXY_API_GID:-0}"
+    PROXY_API_FORCE_INTERVAL="${PROXY_API_FORCE_INTERVAL:-3600}"
+    PROXY_API_ORDERS_PER_HOUR="${PROXY_API_ORDERS_PER_HOUR:-20}"
+    if [[ "$PROXY_API_SOCKET" == */ || "$PROXY_API_SOCKET/" == *"/../"* || "$PROXY_API_SOCKET/" == *"/./"* ]] \
+            || ! is_safe_path "$PROXY_API_SOCKET" || [[ "$(dirname "$PROXY_API_SOCKET")" == "/" ]]; then
+        die "PROXY_API_SOCKET must be an absolute path below a directory, such as /run/proxy-api/api.sock; got: $PROXY_API_SOCKET"
+    fi
+    [[ "$PROXY_API_SOCKET" == /ssl/* ]] \
+        && die "PROXY_API_SOCKET must not be inside /ssl; give the socket a volume of its own"
+    if [[ ! "$PROXY_API_GID" =~ ^[0-9]{1,10}$ ]] || (( 10#$PROXY_API_GID > 2147483647 )); then
+        die "PROXY_API_GID must be a numeric group id; got: $PROXY_API_GID"
+    fi
+    PROXY_API_GID=$((10#$PROXY_API_GID))
+    is_non_negative_int "$PROXY_API_FORCE_INTERVAL" \
+        || die "PROXY_API_FORCE_INTERVAL must be a number of seconds; got: $PROXY_API_FORCE_INTERVAL"
+    is_positive_int "$PROXY_API_ORDERS_PER_HOUR" \
+        || die "PROXY_API_ORDERS_PER_HOUR must be a positive integer; got: $PROXY_API_ORDERS_PER_HOUR"
+
+    # PROXY_API_CLIENTS=name:/path/to/token-file[,name:file...]
+    [[ -n "${PROXY_API_CLIENTS:-}" ]] \
+        || die "PROXY_API_ENABLE=1 needs PROXY_API_CLIENTS (name:/run/secrets/token-file[,...])"
+    split_list ',' "$PROXY_API_CLIENTS" _parts
+    for _p in "${_parts[@]}"; do
+        _p="$(trim_spaces "$_p")"
+        [[ -z "$_p" ]] && continue
+        [[ "$_p" == *:* ]] || die "PROXY_API_CLIENTS entries look like name:/path/to/token-file; got: $_p"
+        _c_name="$(trim_spaces "${_p%%:*}")"
+        _c_file="$(trim_spaces "${_p#*:}")"
+        [[ "$_c_name" =~ ^[a-z0-9][a-z0-9_-]{0,31}$ ]] \
+            || die "PROXY_API_CLIENTS name must be 1-32 lowercase letters, digits, '-' or '_': $_c_name"
+        [[ "${PROXY_API_CLIENT_MAP["$_c_name"]+isset}" == "isset" ]] && die "PROXY_API_CLIENTS lists $_c_name twice"
+        is_safe_path "$_c_file" || die "PROXY_API_CLIENTS token file of $_c_name must be an absolute path; got: $_c_file"
+        [[ -f "$_c_file" && -r "$_c_file" ]] || die "PROXY_API_CLIENTS token file of $_c_name is missing or unreadable: $_c_file"
+        _c_token="$(trim_spaces "$(<"$_c_file")")"
+        [[ ${#_c_token} -ge 32 && "$_c_token" =~ ^[!-~]+$ ]] \
+            || die "PROXY_API_CLIENTS token of $_c_name ($_c_file) must be at least 32 printable characters without spaces"
+        PROXY_API_CLIENT_MAP["$_c_name"]="$_c_file"
+    done
+    unset _c_token
+    [[ ${#PROXY_API_CLIENT_MAP[@]} -gt 0 ]] || die "PROXY_API_CLIENTS names no clients"
+
+    # PROXY_API_SITES=name:host|host[,name:host...]: sites from the
+    # environment whose certificates a client may renew and rotate.
+    if [[ -n "${PROXY_API_SITES:-}" ]]; then
+        split_list ',' "$PROXY_API_SITES" _parts
+        for _p in "${_parts[@]}"; do
+            _p="$(trim_spaces "$_p")"
+            [[ -z "$_p" ]] && continue
+            [[ "$_p" == *:* ]] || die "PROXY_API_SITES entries look like client:host|host; got: $_p"
+            _c_name="$(trim_spaces "${_p%%:*}")"
+            [[ "${PROXY_API_CLIENT_MAP["$_c_name"]+isset}" == "isset" ]] \
+                || die "PROXY_API_SITES names a client that is not in PROXY_API_CLIENTS: $_c_name"
+            split_list '|' "${_p#*:}" _hosts
+            for _h in "${_hosts[@]}"; do
+                _h="$(lower "$(trim_spaces "$_h")")"
+                [[ -z "$_h" ]] && continue
+                require_hostname "$_h" PROXY_API_SITES
+                [[ "${SERVER_NAME_OWNER["$_h"]+isset}" == "isset" ]] \
+                    || die "PROXY_API_SITES host must be a configured site or alias: $_h"
+                PROXY_API_GRANTS["$_c_name"]+="${SERVER_NAME_OWNER["$_h"]} "
+            done
+        done
+    fi
+else
+    for _setting in PROXY_API_SOCKET PROXY_API_GID PROXY_API_CLIENTS PROXY_API_SITES \
+        PROXY_API_FORCE_INTERVAL PROXY_API_ORDERS_PER_HOUR; do
+        [[ -n "${!_setting:-}" ]] && warn "$_setting is ignored: the management API is off (PROXY_API_ENABLE=1 turns it on)"
+    done
 fi
 
 # `reuseport` may appear on only one listen directive per address:port, and QUIC
@@ -1706,12 +1758,96 @@ write_cert_settings() {
         printf 'email=%s\n' "${LETSENCRYPT_EMAIL:-}"
         printf 'server=%s\n' "${LETSENCRYPT_SERVER:-}"
         printf 'staging=%s\n' "$([[ "${LETSENCRYPT_STAGING:-0}" == "1" ]] && echo 1 || echo 0)"
+        printf 'renew_before_days=%s\n' "$LE_RENEW_BEFORE_DAYS"
     } > "$CERTBOT_CONF"
     if [[ -n "${CERT_EXPORT_DIR:-}" ]]; then
         printf 'dir=%s\ngid=%s\n' "$CERT_EXPORT_DIR" "$CERT_EXPORT_GID" > "$CERT_EXPORT_CONF"
     fi
 }
 write_cert_settings
+
+# The management API's configuration, as JSON; only when it is on.
+json_list() {
+    local out="" item
+    for item in "$@"; do
+        out+="${out:+, }$(json_str "$item")"
+    done
+    printf '[%s]' "$out"
+}
+write_api_config() {
+    rm -rf "$(dirname "$PROXY_API_CONFIG")"
+    [[ "$PROXY_API_ENABLED" == "1" ]] || return 0
+    mkdir -p "$(dirname "$PROXY_API_CONFIG")"
+    chmod 700 "$(dirname "$PROXY_API_CONFIG")"
+    local acme_enabled=false server site name first target
+    [[ -n "${LETSENCRYPT_EMAIL:-}" && "${LETSENCRYPT_DISABLE:-0}" != "1" ]] && acme_enabled=true
+    if [[ -n "${LETSENCRYPT_SERVER:-}" ]]; then
+        server="$LETSENCRYPT_SERVER"
+    elif [[ "${LETSENCRYPT_STAGING:-0}" == "1" ]]; then
+        server="https://acme-staging-v02.api.letsencrypt.org/directory"
+    else
+        server="https://acme-v02.api.letsencrypt.org/directory"
+    fi
+    local -a export_sites=()
+    for site in "${!CERT_EXPORT_MAP[@]}"; do
+        export_sites+=("$site")
+    done
+    {
+        printf '{\n'
+        printf '  "socket": %s,\n' "$(json_str "$PROXY_API_SOCKET")"
+        printf '  "gid": %s,\n' "$PROXY_API_GID"
+        printf '  "clients": {'
+        first=1
+        for name in $(printf '%s\n' "${!PROXY_API_CLIENT_MAP[@]}" | sort); do
+            [[ "$first" == 1 ]] || printf ', '
+            first=0
+            printf '%s: %s' "$(json_str "$name")" "$(json_str "${PROXY_API_CLIENT_MAP["$name"]}")"
+        done
+        printf '},\n'
+        printf '  "site_grants": {'
+        first=1
+        for name in $(printf '%s\n' "${!PROXY_API_GRANTS[@]}" | sort); do
+            [[ "$first" == 1 ]] || printf ', '
+            first=0
+            # shellcheck disable=SC2086 # the grant list is space-separated hostnames
+            printf '%s: %s' "$(json_str "$name")" "$(json_list ${PROXY_API_GRANTS["$name"]})"
+        done
+        printf '},\n'
+        printf '  "force_interval": %s,\n' "$PROXY_API_FORCE_INTERVAL"
+        printf '  "orders_per_hour": %s,\n' "$PROXY_API_ORDERS_PER_HOUR"
+        printf '  "renew_interval": %s,\n' "$LETSENCRYPT_RENEW_INTERVAL_SECONDS"
+        printf '  "renew_before_days": %s,\n' "$LE_RENEW_BEFORE_DAYS"
+        printf '  "acme_enabled": %s,\n' "$acme_enabled"
+        printf '  "acme_server": %s,\n' "$(json_str "$server")"
+        printf '  "email": %s,\n' "$(json_str "${LETSENCRYPT_EMAIL:-}")"
+        printf '  "state_dir": "/ssl/proxy-api",\n'
+        if [[ -n "${CERT_EXPORT_DIR:-}" ]]; then
+            printf '  "export_dir": %s,\n' "$(json_str "$CERT_EXPORT_DIR")"
+        else
+            printf '  "export_dir": null,\n'
+        fi
+        printf '  "export_sites": %s,\n' "$(json_list "${export_sites[@]}")"
+        printf '  "sites": ['
+        first=1
+        for site in "${ALL_SITES[@]}"; do
+            [[ "$first" == 1 ]] || printf ','
+            first=0
+            case "$(site_mode "$site")" in
+                proxy) target="${PROXY_MAP["$site"]}" ;;
+                redirect) target="https://${REDIRECT_MAP["$site"]}" ;;
+                tls-terminator) target="${TLS_TERM_MAP["$site"]}" ;;
+                *) target="$(site_static_root "$site")" ;;
+            esac
+            # shellcheck disable=SC2046 # aliases are space-separated hostnames
+            printf '\n    {"host": %s, "mode": %s, "aliases": %s, "target": %s, "https_port": %s}' \
+                "$(json_str "$site")" "$(json_str "$(site_mode "$site")")" \
+                "$(json_list $(site_aliases "$site"))" "$(json_str "$target")" "$(site_https_port "$site")"
+        done
+        printf '\n  ]\n}\n'
+    } > "$PROXY_API_CONFIG"
+    chmod 600 "$PROXY_API_CONFIG"
+}
+write_api_config
 
 cat > /etc/nginx/conf.d/nginx-auto-tls-proxy-00-default.conf <<NGINXEOF
 server {
@@ -1808,6 +1944,9 @@ done
 
 render_php_runtime_config
 print_startup_summary
+if [[ "$PROXY_API_ENABLED" == "1" ]]; then
+    log "Management API: on, socket $PROXY_API_SOCKET (mode 0660, group $PROXY_API_GID), clients: $(printf '%s\n' "${!PROXY_API_CLIENT_MAP[@]}" | sort | paste -sd, -)"
+fi
 
 log "Testing nginx config..."
 if ! nginx -t 2>&1; then
@@ -1830,8 +1969,13 @@ if [[ "${#STATIC_PHP_SITES_ARR[@]}" -gt 0 ]]; then
     PHP_FPM_PID=$!
 fi
 
+PROXY_API_PID=""
 _shutdown() {
     log "Shutting down..."
+    if [[ -n "$PROXY_API_PID" ]]; then
+        kill "$PROXY_API_PID" 2>/dev/null || true
+        wait "$PROXY_API_PID" 2>/dev/null || true
+    fi
     if [[ -n "$PHP_FPM_PID" ]]; then
         kill "$PHP_FPM_PID" 2>/dev/null || true
     fi
@@ -1845,6 +1989,7 @@ trap '_shutdown; exit 0' SIGTERM SIGINT
 trap 'nginx -s reload' SIGHUP
 
 sleep 2
+rm -f /run/proxy-api.pid
 
 if [[ -n "${LETSENCRYPT_EMAIL:-}" && "${LETSENCRYPT_DISABLE:-0}" != "1" ]]; then
     log "Let's Encrypt enabled (email: $LETSENCRYPT_EMAIL)"
@@ -1853,40 +1998,32 @@ if [[ -n "${LETSENCRYPT_EMAIL:-}" && "${LETSENCRYPT_DISABLE:-0}" != "1" ]]; then
     [[ "${LETSENCRYPT_STAGING:-0}" == "1" ]] && log "Using LE staging server"
     [[ -n "${LETSENCRYPT_SERVER:-}" ]] && log "Using ACME server $LETSENCRYPT_SERVER"
 
-    for _site in "${ALL_SITES[@]}"; do
-        # A changed REUSE_CERT_KEYS is recorded for the lineage's next renewal.
-        natp-certbot sync-reuse "$_site" || warn "Could not record the key reuse choice for $_site"
-
-        # A current certificate is deployed as it is, unless CERT_KEY_TYPE now
-        # asks for another key type: then certbot issues it again at once.
-        _want_type="$(site_key_type "$_site")"
-        if le_cert_current_for_site "$_site"; then
-            _have_type="$(key_type_of "$CERTBOT_CONFIG_DIR/live/$_site/privkey.pem")"
-            if [[ -z "$_want_type" || "$_have_type" == "$_want_type" ]]; then
-                log "Valid LE cert already present for $_site; deploying existing lineage"
-                deploy_existing_le_cert "$_site" || warn "Could not deploy existing LE cert for $_site"
-                continue
-            fi
-            log "LE cert for $_site has a ${_have_type:-different} key; CERT_KEY_TYPE asks for $_want_type"
-        fi
-
-        log "Requesting or updating LE cert for $_site ($(read_setting "$CERT_SETTINGS_DIR/$_site" domains))"
-        natp-certbot issue "$_site" || warn "LE cert request failed for $_site; self-signed cert remains in use"
-    done
-
-    (
-        while true; do
-            sleep "$LETSENCRYPT_RENEW_INTERVAL_SECONDS"
-            log "Running certbot renewal check..."
-            certbot renew \
-                "--config-dir" "$CERTBOT_CONFIG_DIR" \
-                "--work-dir" "$CERTBOT_WORK_DIR" \
-                "--logs-dir" "$CERTBOT_LOGS_DIR" \
-                "--deploy-hook" "/usr/local/bin/certbot-deploy.sh" \
-                --quiet 2>&1 || warn "certbot renew had issues"
+    if [[ "$PROXY_API_ENABLED" == "1" ]]; then
+        # The management API's scheduler issues, renews and retries
+        # certificates itself, so that it knows their state.
+        log "Certificates are scheduled by the management API"
+    else
+        # A current certificate (valid for longer than LE_RENEW_BEFORE_DAYS,
+        # covering every name, of the configured key type) is deployed as it
+        # is; anything else goes to certbot. natp-certbot logs and warns.
+        for _site in "${ALL_SITES[@]}"; do
+            natp-certbot startup "$_site" || true
         done
-    ) &
-    log "LE renewal loop started (every ${LETSENCRYPT_RENEW_INTERVAL_SECONDS}s)"
+
+        (
+            while true; do
+                sleep "$LETSENCRYPT_RENEW_INTERVAL_SECONDS"
+                log "Running certbot renewal check..."
+                certbot renew \
+                    "--config-dir" "$CERTBOT_CONFIG_DIR" \
+                    "--work-dir" "$CERTBOT_WORK_DIR" \
+                    "--logs-dir" "$CERTBOT_LOGS_DIR" \
+                    "--deploy-hook" "/usr/local/bin/certbot-deploy.sh" \
+                    --quiet 2>&1 || warn "certbot renew had issues"
+            done
+        ) &
+        log "LE renewal loop started (every ${LETSENCRYPT_RENEW_INTERVAL_SECONDS}s)"
+    fi
 elif [[ -n "${LETSENCRYPT_EMAIL:-}" ]]; then
     log "Let's Encrypt disabled by LETSENCRYPT_DISABLE=1"
 fi
@@ -1897,10 +2034,22 @@ for _site in "${!CERT_EXPORT_MAP[@]}"; do
     natp-cert-export "$_site" || warn "Export of the certificate for $_site failed"
 done
 
+# The management API: only with PROXY_API_ENABLE=1. Otherwise there is no
+# process and no socket.
+if [[ "$PROXY_API_ENABLED" == "1" ]]; then
+    log "Starting the management API on $PROXY_API_SOCKET"
+    python3 -I /usr/local/lib/nginx-auto-tls-proxy/proxy_api.py "$PROXY_API_CONFIG" &
+    PROXY_API_PID=$!
+    printf '%s\n' "$PROXY_API_PID" > /run/proxy-api.pid
+fi
+
 log "nginx-auto-tls-proxy ready."
-if [[ -n "$PHP_FPM_PID" ]]; then
-    wait -n "$NGINX_PID" "$PHP_FPM_PID"
-    log "A supervised process exited; gracefully stopping the other before exiting."
+_supervised=("$NGINX_PID")
+[[ -n "$PHP_FPM_PID" ]] && _supervised+=("$PHP_FPM_PID")
+[[ -n "$PROXY_API_PID" ]] && _supervised+=("$PROXY_API_PID")
+if [[ ${#_supervised[@]} -gt 1 ]]; then
+    wait -n "${_supervised[@]}"
+    log "A supervised process exited; gracefully stopping the others before exiting."
     _shutdown
 else
     wait "$NGINX_PID"

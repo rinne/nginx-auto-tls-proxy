@@ -2,6 +2,26 @@
 
 All notable changes to `nginx-auto-tls-proxy` are recorded here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.4.0] - 2026-12-10
+
+An optional local management API, the second part of fiinu-mailer's request.
+Pull and recreate the container; nothing changes unless
+`PROXY_API_ENABLE=1`.
+
+### Added
+
+- `PROXY_API_ENABLE=1` starts a management API: HTTP/1.1 with JSON on a Unix domain socket (`PROXY_API_SOCKET`, default `/run/proxy-api/api.sock`, mode `0660`, group `PROXY_API_GID`), never on TCP. Without it there is no API process and no socket; other `PROXY_API_*` settings then only log that they are ignored. The API is a small daemon in Python's standard library (certbot already brings Python into the image), supervised like nginx and php-fpm: if it exits, the container stops. It turns on only with clients configured.
+- Clients and tokens: `PROXY_API_CLIENTS=name:/run/secrets/file,...`, bearer tokens of at least 32 characters read from files and compared in constant time. Every client sees every site; `PROXY_API_SITES=client:host|host` grants certificate operations on sites from the environment.
+- Endpoints: `GET /v1/health`, `/v1/sites`, `/v1/sites/{host}`, `/v1/certificates`, `/v1/certificates/{host}` (state, the export's `meta.json` fields or the same description of the served certificate, last attempt and error, retry and next check times, ARI), `POST /v1/certificates/{host}/renew` and `/rotate-key` (`202`, results as events; one forced operation per certificate per `PROXY_API_FORCE_INTERVAL`, default an hour, else `429` with `Retry-After`), `GET /v1/events?after=&wait=` (long poll) and `GET /v1/acme/account` (directory, account URI and contact, with a CAA `accounturi` value for Let's Encrypt).
+- Events `certificate.pending`, `certificate.issued` (with the export generation, `key_changed`, `issuer_changed`, `not_after`), `certificate.failed` (error, rate limiting, retry time) and `certificate.expiring`, kept in `/ssl/proxy-api` for at least 7 days or the last 1000, with ids that keep growing across restarts.
+- With the API on, its scheduler does the certificate work the entrypoint and the bash renewal loop did, so that it knows each certificate's state: startup issuance, renewal checks every `LETSENCRYPT_RENEW_INTERVAL_SECONDS`, retries with a back-off from an hour up to a day (or at the time the CA names), and `PROXY_API_ORDERS_PER_HOUR` (default 20) as a ceiling on new orders. certbot still decides when a certificate is due. Certificates limited by the CA or the ceiling report `rate_limited`.
+- `natp-certbot startup <site>` holds the startup decision (deploy a current certificate, or obtain one) that the entrypoint made itself, so the entrypoint and the API share it.
+- `tests/unit.sh` runs the daemon's unit tests (certbot error parsing, the event store, tokens, certificate details) inside the built image. `tests/smoke-acme.sh` checks that the API is off by default and then exercises it against Pebble: socket permissions, a user outside the group, authentication, grants, status, renewal and rotation through events, the rate limit, the account, long polling and events across a restart. `tests/smoke.sh` checks the settings' validation in dry runs and that the API is off in the main stack. CI and `scripts/publish.sh` run the unit tests.
+
+### Changed
+
+- The healthcheck also fails when the management API was started and has exited.
+
 ## [1.3.0] - 2026-12-10
 
 Certificate key reuse, key type choice and certificate export, the first part

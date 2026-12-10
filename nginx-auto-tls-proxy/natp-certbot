@@ -2,7 +2,9 @@
 # natp-certbot: runs certbot for one certificate with the settings the
 # entrypoint (or the management API) recorded for it.
 #
-#   natp-certbot issue <name>                  obtain or update at startup
+#   natp-certbot startup <name>                deploy a current certificate,
+#                                              or obtain or update it
+#   natp-certbot issue <name>                  obtain or update (certonly)
 #   natp-certbot renew <name> [--force] [--new-key]
 #   natp-certbot sync-reuse <name>             record the key reuse choice
 #
@@ -19,7 +21,7 @@ warn() { printf '[nginx-auto-tls-proxy] WARNING: %s\n' "$*" >&2; }
 die() { printf '[nginx-auto-tls-proxy] ERROR: %s\n' "$*" >&2; exit 1; }
 
 usage() {
-    die "usage: natp-certbot issue <name> | renew <name> [--force] [--new-key] | sync-reuse <name>"
+    die "usage: natp-certbot startup <name> | issue <name> | renew <name> [--force] [--new-key] | sync-reuse <name>"
 }
 
 [[ $# -ge 2 ]] || usage
@@ -93,39 +95,74 @@ common_args=(
     "--deploy-hook" "/usr/local/bin/certbot-deploy.sh"
 )
 
+# A current certificate: valid for longer than renew_before_days, covering
+# every name, with a key of the configured type (when one is configured).
+lineage_current() {
+    local cert="$CERTBOT_CONFIG_DIR/live/$name/fullchain.pem" days san d
+    [[ -f "$cert" ]] || return 1
+    days="$(read_setting "$CERTBOT_CONF" renew_before_days || true)"
+    [[ "$days" =~ ^[0-9]+$ ]] || days=30
+    openssl x509 -in "$cert" -checkend "$((days * 86400))" -noout >/dev/null 2>&1 || return 1
+    san="$(openssl x509 -in "$cert" -noout -ext subjectAltName 2>/dev/null | tr ',' '\n' | tr -d ' ')"
+    for d in $domains; do
+        grep -Fxq "DNS:$d" <<< "$san" || return 1
+    done
+}
+
+issue() {
+    email="$(read_setting "$CERTBOT_CONF" email || true)"
+    server="$(read_setting "$CERTBOT_CONF" server || true)"
+    staging="$(read_setting "$CERTBOT_CONF" staging || true)"
+    [[ -n "$email" ]] || die "no Let's Encrypt account email configured"
+    [[ -n "$domains" ]] || die "no domains recorded for $name"
+    args=(
+        "--non-interactive"
+        "--agree-tos"
+        "--email" "$email"
+        "--webroot" "-w" "/var/www/acme"
+        "${common_args[@]}"
+    )
+    [[ "$staging" == "1" ]] && args+=("--staging")
+    [[ -n "$server" ]] && args+=("--server" "$server")
+    # certbot notices a change between RSA and ECDSA by itself, but not one
+    # of the curve or the RSA key size, so a lineage whose key is of another
+    # type than configured is renewed outright.
+    if [[ -n "$key_type" && -f "$live_key" && "$(key_type_of "$live_key")" != "$key_type" ]]; then
+        args+=("--cert-name" "$name" "--force-renewal" "--expand")
+    else
+        args+=("--cert-name" "$name" "--keep-until-expiring" "--expand")
+    fi
+    for d in $domains; do
+        args+=("-d" "$d")
+    done
+    mapfile -t extra < <(key_args)
+    sync_reuse || true
+    certbot certonly "${args[@]}" "${extra[@]}"
+}
+
 case "$cmd" in
     sync-reuse)
         sync_reuse
         ;;
-    issue)
-        email="$(read_setting "$CERTBOT_CONF" email || true)"
-        server="$(read_setting "$CERTBOT_CONF" server || true)"
-        staging="$(read_setting "$CERTBOT_CONF" staging || true)"
-        [[ -n "$email" ]] || die "no Let's Encrypt account email configured"
-        [[ -n "$domains" ]] || die "no domains recorded for $name"
-        args=(
-            "--non-interactive"
-            "--agree-tos"
-            "--email" "$email"
-            "--webroot" "-w" "/var/www/acme"
-            "${common_args[@]}"
-        )
-        [[ "$staging" == "1" ]] && args+=("--staging")
-        [[ -n "$server" ]] && args+=("--server" "$server")
-        # certbot notices a change between RSA and ECDSA by itself, but not one
-        # of the curve or the RSA key size, so a lineage whose key is of another
-        # type than configured is renewed outright.
-        if [[ -n "$key_type" && -f "$live_key" && "$(key_type_of "$live_key")" != "$key_type" ]]; then
-            args+=("--cert-name" "$name" "--force-renewal" "--expand")
-        else
-            args+=("--cert-name" "$name" "--keep-until-expiring" "--expand")
+    startup)
+        # What the entrypoint does for every site at startup, and the
+        # management API's scheduler for its startup jobs.
+        sync_reuse || warn "Could not record the key reuse choice for $name"
+        if lineage_current; then
+            have_type="$(key_type_of "$live_key")"
+            if [[ -z "$key_type" || "$have_type" == "$key_type" ]]; then
+                log "Valid LE cert already present for $name; deploying existing lineage"
+                RENEWED_LINEAGE="$CERTBOT_CONFIG_DIR/live/$name" /usr/local/bin/certbot-deploy.sh \
+                    || { warn "Could not deploy existing LE cert for $name"; exit 1; }
+                exit 0
+            fi
+            log "LE cert for $name has a ${have_type:-different} key; CERT_KEY_TYPE asks for $key_type"
         fi
-        for d in $domains; do
-            args+=("-d" "$d")
-        done
-        mapfile -t extra < <(key_args)
-        sync_reuse || true
-        exec certbot certonly "${args[@]}" "${extra[@]}"
+        log "Requesting or updating LE cert for $name ($domains)"
+        issue || { warn "LE cert request failed for $name; self-signed cert remains in use"; exit 1; }
+        ;;
+    issue)
+        issue
         ;;
     renew)
         force=0

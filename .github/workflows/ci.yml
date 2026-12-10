@@ -17,5 +17,7 @@ jobs:
         run: tests/smoke-php.sh
       - name: ACME smoke test (Pebble)
         run: tests/smoke-acme.sh
+      - name: Unit tests (management API)
+        run: tests/unit.sh
       - name: Generated configuration unchanged from the baseline release
         run: tests/compare-config.sh
