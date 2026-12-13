@@ -2,6 +2,15 @@
 
 All notable changes to `nginx-auto-tls-proxy` are recorded here. The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.5.2] - 2026-12-13
+
+A quieter log for the management API. Pull and recreate the container; nothing
+to configure.
+
+### Fixed
+
+- An API client that hung up before its answer was written, typically when it restarted during a long poll of `GET /v1/events`, made the API log an "internal error", try to send a `500` to the closed connection, and print two Python tracebacks. A client that has gone away is now dropped without a word; other errors are logged as before.
+
 ## [1.5.1] - 2026-12-10
 
 Fixes in the certificate export and the management API, from a problem report

@@ -1576,6 +1576,11 @@ class ApiError(Exception):
         self.headers = headers or {}
 
 
+# A client that went away before its answer was written: a restart, or its own
+# timeout during a long poll. Nothing to answer and nothing wrong.
+CLIENT_GONE = (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)
+
+
 class Server(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
     daemon_threads = True
     request_queue_size = 64
@@ -1600,6 +1605,14 @@ class Server(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
             super().process_request_thread(request, client_address)
         finally:
             self.slots.release()
+
+    def handle_error(self, request, client_address):
+        # socketserver prints a traceback for every exception that leaves a
+        # handler; a client hanging up (also while its request is read) is
+        # not one worth printing.
+        if isinstance(sys.exc_info()[1], CLIENT_GONE):
+            return
+        super().handle_error(request, client_address)
 
 
 ROUTES = [
@@ -1661,6 +1674,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
 
     def dispatch(self):
         try:
+            self._dispatch()
+        except CLIENT_GONE:
+            self.close_connection = True
+
+    def _dispatch(self):
+        try:
             url = urllib.parse.urlsplit(self.path)
             query = urllib.parse.parse_qs(url.query, keep_blank_values=True)
             client = self.api.authenticate(self.headers.get("Authorization"))
@@ -1691,6 +1710,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             raise ApiError(404, "not_found", "no such endpoint: %s" % url.path)
         except ApiError as e:
             self.send_json(e.status, {"error": e.code, "message": e.message}, e.headers)
+        except CLIENT_GONE:
+            raise
         except Exception as e:  # pylint: disable=broad-except
             log("internal error on %s %s: %r" % (self.command, self.path, e))
             self.send_json(500, {"error": "internal", "message": "internal error"})

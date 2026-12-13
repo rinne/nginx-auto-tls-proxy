@@ -443,6 +443,15 @@ t0="$(date +%s)"
 body="$(body_of "$(mailer GET "/v1/events?after=$last&wait=2")")"
 [[ "$(jget "$body" events)" == "[]" && $(( $(date +%s) - t0 )) -ge 2 ]] || fail "long poll: $body"
 
+# A client that hangs up during a long poll (as when it restarts) leaves no
+# error and no traceback in the log.
+"${COMPOSE[@]}" exec -T -u 10001:4243 proxy timeout 1 curl -sS --unix-socket /run/proxy-api/api.sock \
+    -H "Authorization: Bearer $MAILER_TOKEN" "http://localhost/v1/events?after=$last&wait=3" >/dev/null 2>&1 || true
+sleep 3
+logs="$("${COMPOSE[@]}" logs proxy 2>&1)"
+[[ "$logs" != *Traceback* && "$logs" != *"internal error on GET /v1/events"* ]] \
+    || fail "a client hanging up during a long poll left errors in the log"
+
 # Events survive a restart; ids carry on.
 first="$(jget "$(body_of "$(mailer GET '/v1/events?after=0')")" events.0.id)"
 "${API_ENV[@]}" "${COMPOSE[@]}" restart proxy >/dev/null

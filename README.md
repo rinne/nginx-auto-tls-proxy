@@ -1722,6 +1722,10 @@ docker compose pull && docker compose up -d
 Note that a `ports:` change needs `docker compose up -d` to recreate the
 container — `docker compose restart` will not pick it up.
 
+**1.5.1 → 1.5.2** stops the management API from logging tracebacks when a
+client hangs up before its answer is written, as during a long poll when the
+client restarts. Pull and recreate as above.
+
 **1.5.0 → 1.5.1** fixes how certificate exports fail and recover, and three
 details of the management API: a failed export is retried and reported
 (`export_in_sync`, `certificate.export_failed`), an export is checked on the
